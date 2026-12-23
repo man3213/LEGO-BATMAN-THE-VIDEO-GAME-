@@ -45,7 +45,8 @@ data class GraphicsSettings(
     val hapticFeedback: Boolean = true
 ) {
     companion object {
-        const val DEFAULT_DRIVER_NAME = "System Mali-G57 (Default)"
+        const val DEFAULT_DRIVER_NAME = "System GPU Driver (Default)"
+        internal const val LEGACY_DEFAULT_DRIVER_NAME = "System Mali-G57 (Default)"
     }
 }
 
@@ -109,6 +110,8 @@ data class GamepadLiveState(
     val pressedButtons: Set<String> = emptySet(),
     val analogX: Float = 0f,
     val analogY: Float = 0f,
+    val analogRx: Float = 0f,
+    val analogRy: Float = 0f,
     val hatX: Float = 0f,
     val hatY: Float = 0f
 )
@@ -174,7 +177,9 @@ class LauncherRepository(private val context: Context) {
             softwareSkinning = prefs[Keys.SW_SKINNING] ?: true,
             cacheIsoInRam = prefs[Keys.CACHE_ISO] ?: false,
             showFps = prefs[Keys.SHOW_FPS] ?: true,
-            activeDriverName = prefs[Keys.DRIVER] ?: GraphicsSettings.DEFAULT_DRIVER_NAME,
+            activeDriverName = prefs[Keys.DRIVER]?.takeIf {
+                it.isNotBlank() && it != GraphicsSettings.LEGACY_DEFAULT_DRIVER_NAME
+            } ?: GraphicsSettings.DEFAULT_DRIVER_NAME,
             activeBiosName = prefs[Keys.BIOS] ?: "",
             showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true,
             padOpacity = prefs[Keys.PAD_OPACITY] ?: 0.72f,
@@ -304,6 +309,10 @@ class LauncherRepository(private val context: Context) {
                     }
                     outs.flush()
                 }
+            }
+            if (copied <= 0L) {
+                part.delete()
+                return ImportResult.Error("File BIOS yang dipilih kosong (0 byte).")
             }
             val check = Ps2BiosValidator.validateFile(part, rawName)
             if (check is Ps2BiosCheck.Rejected) {
@@ -564,6 +573,10 @@ class LauncherRepository(private val context: Context) {
                     }
                     outs.flush()
                 }
+            }
+            if (copied <= 0L) {
+                part.delete()
+                return ImportResult.Error("File yang dipilih kosong (0 byte).")
             }
             if (validateLegoBatman) {
                 val check = LegoBatmanValidator.validateFile(part, fileName)

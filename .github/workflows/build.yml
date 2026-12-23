@@ -30,10 +30,12 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "TARGET_ABIS=arm64-v8a" >> "$GITHUB_ENV"
 
           SDKMANAGER=""
           for candidate in \
             "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
             "$SDK_ROOT/tools/bin/sdkmanager" \
             "$(command -v sdkmanager || true)"; do
             if [ -n "$candidate" ] && [ -x "$candidate" ]; then
@@ -43,86 +45,155 @@ jobs:
           done
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found, downloading latest command-line tools..."
+            echo "sdkmanager not found, downloading Android command-line tools..."
             mkdir -p "$SDK_ROOT/cmdline-tools"
-            curl -fSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o cmdtools.zip
-            unzip -q cmdtools.zip -d cmdtools_tmp
+            curl -fSL --retry 3 --retry-delay 3 \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" \
+              -o cmdtools.zip
+            rm -rf cmdtools_tmp
+            unzip -oq cmdtools.zip -d cmdtools_tmp
             rm -rf "$SDK_ROOT/cmdline-tools/latest"
             mv cmdtools_tmp/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
             rm -rf cmdtools.zip cmdtools_tmp
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           fi
 
-          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
+          # Accept SDK licenses safely without triggering SIGPIPE from `yes`
+          set +o pipefail
+          yes 2>/dev/null | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          set -o pipefail
+
+          # Reuse any pre-installed NDK (26/27/28) or install 27.2.12479018
           DETECTED_NDK=""
           if [ -d "$SDK_ROOT/ndk" ]; then
-            DETECTED_NDK="$(ls -1 "$SDK_ROOT/ndk" | sort -V | tail -n 1 || true)"
+            DETECTED_NDK="$(ls -1 "$SDK_ROOT/ndk" 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$DETECTED_NDK" ]; then
-            echo "No pre-installed NDK found; installing NDK 27.2.12479018..."
+            echo "No pre-installed NDK found; installing ndk;27.2.12479018..."
             "$SDKMANAGER" --install "ndk;27.2.12479018"
             DETECTED_NDK="27.2.12479018"
           fi
           echo "Using NDK: $DETECTED_NDK"
           echo "ANDROID_NDK_VERSION=$DETECTED_NDK" >> "$GITHUB_ENV"
 
-          if [ ! -d "$SDK_ROOT/cmake/3.22.1" ]; then
-            "$SDKMANAGER" --install "cmake;3.22.1"
+          # Reuse any pre-installed CMake >= 3.22.1 or install 3.22.1
+          DETECTED_CMAKE=""
+          if [ -d "$SDK_ROOT/cmake" ]; then
+            DETECTED_CMAKE="$(ls -1 "$SDK_ROOT/cmake" 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
+          if [ -z "$DETECTED_CMAKE" ]; then
+            echo "No pre-installed CMake found; installing cmake;3.22.1..."
+            "$SDKMANAGER" --install "cmake;3.22.1"
+            DETECTED_CMAKE="3.22.1"
+          fi
+          echo "Using CMake: $DETECTED_CMAKE"
+          echo "CMAKE_VERSION=$DETECTED_CMAKE" >> "$GITHUB_ENV"
 
-          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" || true
-          "$SDKMANAGER" --install "platforms;android-37" || true
+          # Ensure required Android platform & build-tools are present
+          if [ ! -d "$SDK_ROOT/platforms/android-36" ]; then
+            "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" || true
+          fi
+          if [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
+            if ! "$SDKMANAGER" --install "platforms;android-37"; then
+              echo "::warning::platforms;android-37 install returned non-zero; trying platforms;android-37.0..."
+              "$SDKMANAGER" --install "platforms;android-37.0" || true
+            fi
+          fi
+          echo "Installed platforms:"
+          ls -1 "$SDK_ROOT/platforms" 2>/dev/null || true
 
-      - name: Download PS2 Libretro Cores (ARM64) & System Assets
+      - name: Download PS2 Libretro Cores (ARM64)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/jniLibs/arm64-v8a
-          mkdir -p app/src/main/assets/system/pcsx2/bios
 
           download_core() {
             local archive_name="$1"
             local out_name="$2"
             local url="https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/${archive_name}"
+            local zip_path="core_${out_name}.zip"
+            local tmp_dir="tmp_${out_name}"
+
             echo "Downloading ${archive_name} for arm64-v8a..."
-            if curl -fSL --retry 4 --retry-delay 3 -A "Mozilla/5.0" "$url" -o "core_${out_name}.zip"; then
-              rm -rf "tmp_${out_name}"
-              unzip -oq "core_${out_name}.zip" -d "tmp_${out_name}"
-              local so_file
-              so_file="$(find "tmp_${out_name}" -name "*.so" | head -n 1 || true)"
-              if [ -n "$so_file" ]; then
+            rm -rf "$tmp_dir" "$zip_path"
+            if ! curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 180 \
+              -A "Mozilla/5.0" "$url" -o "$zip_path"; then
+              echo "::warning::Failed to download ${archive_name} from buildbot"
+              rm -f "$zip_path"
+              return 0
+            fi
+
+            local zip_size
+            zip_size="$(wc -c < "$zip_path" | tr -d ' ')"
+            if [ "$zip_size" -lt 100000 ]; then
+              echo "::warning::Downloaded ${archive_name} is too small (${zip_size} bytes); skipping"
+              rm -f "$zip_path"
+              return 0
+            fi
+
+            mkdir -p "$tmp_dir"
+            unzip -oq "$zip_path" -d "$tmp_dir" || true
+
+            # Avoid `find | head` SIGPIPE under pipefail by reading into a variable first
+            local so_list so_file
+            so_list="$(find "$tmp_dir" -type f -name "*.so" 2>/dev/null || true)"
+            so_file="${so_list%%$'\n'*}"
+            if [ -n "$so_file" ] && [ -f "$so_file" ]; then
+              local so_size
+              so_size="$(wc -c < "$so_file" | tr -d ' ')"
+              if [ "$so_size" -ge 100000 ]; then
                 cp "$so_file" "app/src/main/jniLibs/arm64-v8a/${out_name}"
                 ls -lh "app/src/main/jniLibs/arm64-v8a/${out_name}"
               else
-                echo "::warning::No .so found inside ${archive_name}"
+                echo "::warning::Extracted ${out_name} is too small (${so_size} bytes); skipping"
               fi
-              rm -rf "tmp_${out_name}" "core_${out_name}.zip"
             else
-              echo "::warning::Failed to download ${archive_name}"
+              echo "::warning::No .so found inside ${archive_name}"
             fi
+
+            rm -rf "$tmp_dir" "$zip_path"
           }
 
-          # Primary BIOS-backed PCSX2 ARM64 core + HLE Play! ARM64 fallback core
           download_core "pcee2_libretro_android.so.zip" "libpcee2_libretro.so"
           download_core "play_libretro_android.so.zip" "libplay_libretro.so"
 
-          echo "Downloading PCSX2/LRPS2 system resources (GameIndex.yaml & shaders)..."
-          if curl -fSL --retry 4 --retry-delay 3 -A "Mozilla/5.0" "https://buildbot.libretro.com/assets/system/LRPS2.zip" -o lrps2_assets.zip; then
-            unzip -oq lrps2_assets.zip -d tmp_assets
-            if [ -d "tmp_assets/pcsx2" ]; then
-              cp -r tmp_assets/pcsx2/* app/src/main/assets/system/pcsx2/
+          echo "Bundled ARM64 cores:"
+          ls -lh app/src/main/jniLibs/arm64-v8a/ || true
+
+      - name: Download PCSX2 / LRPS2 System Assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/system/pcsx2/bios
+
+          rm -rf tmp_assets lrps2_assets.zip
+          echo "Downloading LRPS2.zip system resources..."
+          if curl -fSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 180 \
+            -A "Mozilla/5.0" "https://buildbot.libretro.com/assets/system/LRPS2.zip" -o lrps2_assets.zip; then
+            local_size="$(wc -c < lrps2_assets.zip | tr -d ' ')"
+            if [ "$local_size" -ge 10000 ]; then
+              mkdir -p tmp_assets
+              unzip -oq lrps2_assets.zip -d tmp_assets || true
+              src_dir="tmp_assets"
+              if [ -d "tmp_assets/pcsx2" ]; then
+                src_dir="tmp_assets/pcsx2"
+              fi
+              if [ -n "$(ls -A "$src_dir" 2>/dev/null || true)" ]; then
+                cp -r "$src_dir"/. app/src/main/assets/system/pcsx2/
+                ls -lh app/src/main/assets/system/pcsx2/ | head -n 20 || true
+              else
+                echo "::warning::LRPS2.zip extracted empty directory"
+              fi
             else
-              cp -r tmp_assets/* app/src/main/assets/system/pcsx2/
+              echo "::warning::LRPS2.zip too small (${local_size} bytes); skipping"
             fi
-            rm -rf tmp_assets lrps2_assets.zip
-            ls -lh app/src/main/assets/system/pcsx2/ | head -n 20
           else
             echo "::warning::Failed to download LRPS2.zip system assets"
           fi
-
-          echo "TARGET_ABIS=arm64-v8a" >> "$GITHUB_ENV"
-          echo "Enabled ABI: arm64-v8a"
+          rm -rf tmp_assets lrps2_assets.zip
 
       - name: Generate Debug Keystore for CI Signing
         shell: bash
@@ -139,33 +210,67 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Setup Gradle 9.3.1
+      - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.3.1'
+          gradle-version: wrapper
+
+      - name: Ensure Gradle Wrapper Executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            sed -i 's/\r$//' gradlew || true
+          fi
 
       - name: Run Unit Tests
-        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+          else
+            gradle :app:testDebugUnitTest --no-daemon --stacktrace
+          fi
 
       - name: Build ARM64 PS2 Debug APK
         env:
           ENABLE_NATIVE_BUILD: "true"
           ENABLE_ABI_SPLITS: "false"
-        run: gradle assembleDebug --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
 
-      - name: Rename Output APK
+      - name: Rename & Verify Output APK
         shell: bash
         run: |
           set -euo pipefail
           OUT_DIR="app/build/outputs/apk/renamed"
           mkdir -p "$OUT_DIR"
-          for f in app/build/outputs/apk/debug/*debug*.apk; do
-            if [ -f "$f" ]; then
-              cp "$f" "$OUT_DIR/Lego Batman The Video Game PS2 (arm64-v8a).apk"
-              break
-            fi
-          done
-          ls -lh "$OUT_DIR"/*.apk
+
+          APK_LIST="$(find app/build/outputs/apk/debug -type f -name "*.apk" 2>/dev/null || true)"
+          APK_SRC="${APK_LIST%%$'\n'*}"
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "::error::No debug APK found in app/build/outputs/apk/debug"
+            exit 1
+          fi
+
+          DEST_APK="$OUT_DIR/Lego Batman The Video Game PS2 (arm64-v8a).apk"
+          cp "$APK_SRC" "$DEST_APK"
+          ls -lh "$DEST_APK"
+
+          echo "Verifying native ARM64 libraries inside APK..."
+          if ! unzip -l "$DEST_APK" | grep -q "lib/arm64-v8a/libretrobridge.so"; then
+            echo "::error::Missing lib/arm64-v8a/libretrobridge.so inside built APK"
+            exit 1
+          fi
+          unzip -l "$DEST_APK" | grep "lib/arm64-v8a/" || true
 
       - name: Upload ARM64 PS2 APK
         uses: actions/upload-artifact@v4

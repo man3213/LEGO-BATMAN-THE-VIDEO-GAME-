@@ -28,10 +28,11 @@ namespace {
     // -------------------------------------------------------------------------
     constexpr size_t AUDIO_RING_FRAMES = 16384;         // Power of 2 (~341 ms hard cap @ 48 kHz)
     constexpr size_t AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-    constexpr size_t AUDIO_PREBUFFER_FRAMES = 1024;     // ~21 ms startup cushion
-    constexpr size_t AUDIO_TARGET_FRAMES = 2048;        // ~42 ms target steady-state latency
-    constexpr size_t AUDIO_MAX_LATENCY_FRAMES = 4096;   // ~85 ms high-water catch-up threshold
-    constexpr size_t AUDIO_CROSSFADE_FRAMES = 128;      // ~2.6 ms click-free crossfade on jump
+    constexpr size_t AUDIO_PREBUFFER_FRAMES = 1536;     // ~32 ms startup cushion for PS2 frame jitter
+    constexpr size_t AUDIO_TARGET_FRAMES = 2400;        // ~50 ms target steady-state latency
+    constexpr size_t AUDIO_MAX_LATENCY_FRAMES = 5120;   // ~106 ms high-water catch-up threshold
+    constexpr size_t AUDIO_CROSSFADE_FRAMES = 192;      // ~4 ms raised-cosine click-free crossfade
+    constexpr double AUDIO_PI = 3.14159265358979323846;
 
     int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
     std::atomic<size_t> g_ring_write{0};
@@ -40,6 +41,7 @@ namespace {
     std::atomic<bool> g_ring_reset_req{false};
     std::atomic<double> g_ratio_base{1.0};              // core_rate / device_rate
     double g_resample_phase = 0.0;
+    double g_smoothed_step = 1.0;
     int16_t g_last_l = 0;
     int16_t g_last_r = 0;
 
@@ -57,6 +59,7 @@ namespace {
         g_audio_primed.store(false, std::memory_order_release);
         g_ring_reset_req.store(false, std::memory_order_release);
         g_resample_phase = 0.0;
+        g_smoothed_step = g_ratio_base.load(std::memory_order_relaxed);
         g_last_l = 0;
         g_last_r = 0;
     }
@@ -134,6 +137,7 @@ namespace {
             g_ring_read.store(g_ring_write.load(std::memory_order_acquire), std::memory_order_release);
             g_audio_primed.store(false, std::memory_order_release);
             g_resample_phase = 0.0;
+            g_smoothed_step = g_ratio_base.load(std::memory_order_relaxed);
             g_last_l = 0;
             g_last_r = 0;
             std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
@@ -155,6 +159,7 @@ namespace {
             if (avail < AUDIO_PREBUFFER_FRAMES) {
                 std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
                 g_resample_phase = 0.0;
+                g_smoothed_step = g_ratio_base.load(std::memory_order_relaxed);
                 g_last_l = 0;
                 g_last_r = 0;
                 return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
@@ -172,16 +177,19 @@ namespace {
             r += skip;
             avail -= skip;
             g_resample_phase = 0.0;
+            g_smoothed_step = g_ratio_base.load(std::memory_order_relaxed);
             did_catchup = true;
         }
 
-        // Dynamic drift control (<= ±1.5% inaudible pitch shift) prevents underrun crackles & latency creep
+        // Low-pass smoothed drift control (<= ±1.2% inaudible shift) eliminates pitch jitter & crackles
+        double base_ratio = g_ratio_base.load(std::memory_order_relaxed);
         double drift = ((double)avail - (double)AUDIO_TARGET_FRAMES) / (double)AUDIO_TARGET_FRAMES;
         if (drift > 1.0) drift = 1.0;
         if (drift < -1.0) drift = -1.0;
-        double step = g_ratio_base.load(std::memory_order_relaxed) * (1.0 + drift * 0.015);
-        if (step < 0.90) step = 0.90;
-        if (step > 1.10) step = 1.10;
+        double target_step = base_ratio * (1.0 + drift * 0.012);
+        target_step = std::clamp(target_step, base_ratio * 0.988, base_ratio * 1.012);
+        g_smoothed_step = g_smoothed_step * 0.995 + target_step * 0.005;
+        double step = std::clamp(g_smoothed_step, 0.90, 1.10);
 
         int32_t produced = 0;
         double phase = g_resample_phase;
@@ -198,10 +206,11 @@ namespace {
             int16_t sr = (int16_t)std::clamp((int32_t)rr, -32768, 32767);
 
             if (did_catchup && produced < (int32_t)AUDIO_CROSSFADE_FRAMES) {
-                int32_t w_new = produced + 1;
-                int32_t w_old = (int32_t)AUDIO_CROSSFADE_FRAMES - w_new;
-                sl = (int16_t)((fade_l * w_old + sl * w_new) / (int32_t)AUDIO_CROSSFADE_FRAMES);
-                sr = (int16_t)((fade_r * w_old + sr * w_new) / (int32_t)AUDIO_CROSSFADE_FRAMES);
+                double t = (double)(produced + 1) / (double)AUDIO_CROSSFADE_FRAMES;
+                double gain_new = 0.5 * (1.0 - std::cos(AUDIO_PI * t));
+                double gain_old = 1.0 - gain_new;
+                sl = (int16_t)std::clamp((int32_t)((double)fade_l * gain_old + (double)sl * gain_new), -32768, 32767);
+                sr = (int16_t)std::clamp((int32_t)((double)fade_r * gain_old + (double)sr * gain_new), -32768, 32767);
             }
 
             g_last_l = sl;
@@ -287,7 +296,7 @@ namespace {
         p_aaudio_set_channels(builder, 2);
         p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
         if (p_aaudio_set_perf) p_aaudio_set_perf(builder, perfMode);
-        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 4096);
+        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 8192);
         p_aaudio_set_data_cb(builder, aaudio_data_callback, nullptr);
 
         int32_t res = p_aaudio_open(builder, &g_audio_stream);
@@ -313,17 +322,15 @@ namespace {
         if (opened && g_audio_stream) {
             int32_t burst = p_aaudio_get_burst ? p_aaudio_get_burst(g_audio_stream) : 256;
             if (p_aaudio_set_buf_size && burst > 0) {
-                int32_t desired = std::min(2048, std::max(512, burst * 2));
+                int32_t desired = std::clamp(burst * 3, 1024, 2560);
                 p_aaudio_set_buf_size(g_audio_stream, desired);
             }
             int32_t actualRate = p_aaudio_get_rate ? p_aaudio_get_rate(g_audio_stream) : targetRate;
-            if (actualRate > 0) {
-                g_ratio_base.store(sampleRate / (double)actualRate, std::memory_order_relaxed);
-            } else {
-                g_ratio_base.store(1.0, std::memory_order_relaxed);
-            }
+            double ratio = (actualRate > 0) ? (sampleRate / (double)actualRate) : 1.0;
+            g_ratio_base.store(ratio, std::memory_order_relaxed);
+            g_smoothed_step = ratio;
             LOGI("AAudio PS2 stream opened: req=%dHz actual=%dHz burst=%d ratio=%.4f",
-                 targetRate, actualRate, burst, g_ratio_base.load());
+                 targetRate, actualRate, burst, ratio);
             p_aaudio_start(g_audio_stream);
         } else {
             LOGE("AAudio openStream failed");
@@ -380,6 +387,7 @@ namespace {
 
     GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
     GLuint g_sw_tex = 0;
+    int g_sw_tex_w = 0, g_sw_tex_h = 0, g_sw_tex_fmt = -1;
     GLuint g_program = 0, g_vbo = 0;
     GLint g_attr_pos = 0, g_attr_uv = 1, g_uni_tex = -1;
 
@@ -388,6 +396,8 @@ namespace {
     bool g_cached_flip = false;
     GLuint g_cached_tex = 0;
     bool g_cached_filter = true;
+    float g_last_u_max = 1.0f, g_last_v_max = 1.0f;
+    bool g_last_flip = true;
 
     void reset_core_symbols() {
         p_retro_init = nullptr;
@@ -501,12 +511,23 @@ namespace {
     }
 
     void destroy_gl_resources() {
-        if (g_fbo) { glDeleteFramebuffers(1, &g_fbo); g_fbo = 0; }
-        if (g_fbo_rbo) { glDeleteRenderbuffers(1, &g_fbo_rbo); g_fbo_rbo = 0; }
-        if (g_fbo_tex) { glDeleteTextures(1, &g_fbo_tex); g_fbo_tex = 0; }
-        if (g_sw_tex) { glDeleteTextures(1, &g_sw_tex); g_sw_tex = 0; }
-        if (g_vbo) { glDeleteBuffers(1, &g_vbo); g_vbo = 0; }
-        if (g_program) { glDeleteProgram(g_program); g_program = 0; }
+        if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+            if (g_fbo) glDeleteFramebuffers(1, &g_fbo);
+            if (g_fbo_rbo) glDeleteRenderbuffers(1, &g_fbo_rbo);
+            if (g_fbo_tex) glDeleteTextures(1, &g_fbo_tex);
+            if (g_sw_tex) glDeleteTextures(1, &g_sw_tex);
+            if (g_vbo) glDeleteBuffers(1, &g_vbo);
+            if (g_program) glDeleteProgram(g_program);
+        }
+        g_fbo = 0;
+        g_fbo_rbo = 0;
+        g_fbo_tex = 0;
+        g_sw_tex = 0;
+        g_sw_tex_w = 0;
+        g_sw_tex_h = 0;
+        g_sw_tex_fmt = -1;
+        g_vbo = 0;
+        g_program = 0;
         g_cached_tex = 0;
         g_cached_w = -1;
         g_cached_h = -1;
@@ -777,10 +798,23 @@ namespace {
         glEnableVertexAttribArray(g_attr_uv);
         glVertexAttribPointer(g_attr_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(g_attr_pos);
+        glDisableVertexAttribArray(g_attr_uv);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        g_last_u_max = uMax;
+        g_last_v_max = vMax;
+        g_last_flip = flipY;
     }
 
     void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
-        if (!data || width == 0 || height == 0) return;
+        if (!data) {
+            // Libretro frame duplication: redraw last valid frame to prevent black flicker on GLSurfaceView
+            if (g_cached_tex != 0) {
+                draw_textured_quad(g_cached_tex, g_last_u_max, g_last_v_max, g_last_flip);
+            }
+            return;
+        }
+        if (width == 0 || height == 0) return;
         if (data == RETRO_HW_FRAME_BUFFER_VALID) {
             float uMax = (float)width / (float)g_active_fbo_w;
             float vMax = (float)height / (float)g_active_fbo_h;
@@ -789,18 +823,34 @@ namespace {
             draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin);
         } else {
             glBindTexture(GL_TEXTURE_2D, g_sw_tex);
-            size_t bpp = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) ? 4 : 2;
+            const bool isXrgb = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888);
+            const size_t bpp = isXrgb ? 4 : 2;
+            const int fmtId = isXrgb ? 1 : 0;
+            glPixelStorei(GL_UNPACK_ALIGNMENT, isXrgb ? 4 : 2);
             if (g_is_gles3 && pitch > 0) {
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / bpp));
             }
-            if (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            const bool sameAlloc = (g_sw_tex_w == (int)width && g_sw_tex_h == (int)height && g_sw_tex_fmt == fmtId);
+            if (sameAlloc) {
+                if (isXrgb) {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, data);
+                } else {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
+                }
             } else {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
+                if (isXrgb) {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+                } else {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
+                }
+                g_sw_tex_w = (int)width;
+                g_sw_tex_h = (int)height;
+                g_sw_tex_fmt = fmtId;
             }
             if (g_is_gles3) {
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true);
         }
     }
@@ -852,7 +902,7 @@ namespace {
         g_game_loaded = false;
         g_paused = false;
         close_audio();
-        if (g_hw_render.context_destroy) {
+        if (g_hw_render.context_destroy && eglGetCurrentContext() != EGL_NO_CONTEXT) {
             g_hw_render.context_destroy();
         }
         if (p_retro_unload_game) p_retro_unload_game();
@@ -890,6 +940,16 @@ RETRO_JNI(void, configure)(
     g_last_error.clear();
     g_vars.clear();
     g_allowed_values.clear();
+    g_vars_updated = false;
+    g_paused = false;
+    g_buttons = 0;
+    g_analog_lx = 0;
+    g_analog_ly = 0;
+    g_analog_rx = 0;
+    g_analog_ry = 0;
+    g_sw_tex_w = 0;
+    g_sw_tex_h = 0;
+    g_sw_tex_fmt = -1;
 }
 
 RETRO_JNI(void, setMaxFboSize)(JNIEnv*, jobject, jint width, jint height) {

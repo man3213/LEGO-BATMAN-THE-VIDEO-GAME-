@@ -686,7 +686,7 @@ fun GraphicsTab(
         item {
             SettingSectionCard(
                 title = "Preset Manual (Semua Kelas HP)",
-                subtitle = "Hemat (HP ringan) • Optimal (Advan X1 lancar) • Tajam (2x HD / HP flagship)."
+                subtitle = "Hemat (HP ringan) • Optimal (Mid-Range lancar) • Tajam (2x HD / Flagship)."
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -729,7 +729,7 @@ fun GraphicsTab(
         item {
             SettingSectionCard(
                 title = "Resolusi Render Internal PS2",
-                subtitle = "1x PS2 paling stabil & minim gremesek di Mali-G57; pilih 2x HD jika FPS sudah aman."
+                subtitle = "1x PS2 paling stabil & minim gremesek di GPU ${deviceProfile.gpuName}; pilih 2x HD jika FPS sudah aman."
             ) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("640x448" to "1x (PS2)", "1280x896" to "2x HD", "1920x1344" to "3x FHD").forEach { (res, label) ->
@@ -799,7 +799,7 @@ fun GraphicsTab(
                 )
                 SettingSwitchRow(
                     title = "Hardware Transform",
-                    subtitle = "Pindahkan kalkulasi geometri 3D ke GPU Mali-G57.",
+                    subtitle = "Pindahkan kalkulasi geometri 3D ke GPU ${deviceProfile.gpuName}.",
                     checked = settings.hardwareTransform,
                     onCheckedChange = { onSave(settings.copy(hardwareTransform = it)) }
                 )
@@ -823,7 +823,7 @@ fun GraphicsTab(
                 )
                 SettingSwitchRow(
                     title = "Lazy Texture Caching",
-                    subtitle = "Hemat bandwidth GPU Mali saat memuat tekstur berulang.",
+                    subtitle = "Hemat bandwidth GPU saat memuat tekstur berulang.",
                     checked = settings.lazyTextureCaching,
                     onCheckedChange = { onSave(settings.copy(lazyTextureCaching = it)) }
                 )
@@ -926,7 +926,7 @@ fun DriversTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            MaliWarningCard()
+            GpuDriverInfoCard(profile = uiState.deviceProfile)
         }
 
         item {
@@ -937,6 +937,22 @@ fun DriversTab(
                 ) {
                     Text("Model", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
                     Text("${Build.MANUFACTURER} ${Build.MODEL}", style = MaterialTheme.typography.labelSmall, color = GothamTextPrimary)
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("GPU", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
+                    Text(
+                        text = if (uiState.deviceProfile.gpuVendor.isNotBlank()) {
+                            "${uiState.deviceProfile.gpuName} (${uiState.deviceProfile.gpuVendor})"
+                        } else {
+                            uiState.deviceProfile.gpuName
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GothamGold
+                    )
                 }
                 Spacer(Modifier.height(4.dp))
                 Row(
@@ -999,13 +1015,14 @@ fun DriversTab(
                     Spacer(Modifier.width(6.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = driver.name,
+                            text = if (driver.isBuiltIn) "${driver.name} — ${uiState.deviceProfile.gpuName}"
+                            else driver.name,
                             style = MaterialTheme.typography.bodyMedium,
                             color = GothamTextPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = if (driver.isBuiltIn) "Driver bawaan sistem — stabil untuk OpenGL ES 3.0"
+                            text = if (driver.isBuiltIn) "Driver bawaan sistem — stabil untuk OpenGL ES ${uiState.engineStatus.glesVersion}"
                             else "Custom driver • ${driver.sizeBytes / 1024L} KB",
                             style = MaterialTheme.typography.bodySmall,
                             color = GothamTextMuted

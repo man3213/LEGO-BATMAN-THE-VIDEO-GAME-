@@ -107,6 +107,8 @@ class MainActivity : ComponentActivity() {
 
     private val _livePadState = MutableStateFlow(GamepadLiveState())
     val livePadState: StateFlow<GamepadLiveState> = _livePadState.asStateFlow()
+    private var analogL2Down = false
+    private var analogR2Down = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -159,9 +161,45 @@ class MainActivity : ComponentActivity() {
         ) {
             val lx = deadzone(event.getAxisValue(MotionEvent.AXIS_X))
             val ly = deadzone(event.getAxisValue(MotionEvent.AXIS_Y))
+            val rx = deadzone(
+                event.getAxisValue(MotionEvent.AXIS_Z).takeIf { abs(it) > 0.01f }
+                    ?: event.getAxisValue(MotionEvent.AXIS_RX)
+            )
+            val ry = deadzone(
+                event.getAxisValue(MotionEvent.AXIS_RZ).takeIf { abs(it) > 0.01f }
+                    ?: event.getAxisValue(MotionEvent.AXIS_RY)
+            )
             val hx = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-            _livePadState.update { it.copy(analogX = lx, analogY = ly, hatX = hx, hatY = hy) }
+            val lTrig = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
+                .coerceAtLeast(event.getAxisValue(MotionEvent.AXIS_BRAKE))
+            val rTrig = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
+                .coerceAtLeast(event.getAxisValue(MotionEvent.AXIS_GAS))
+            val l2Now = lTrig > 0.35f
+            val r2Now = rTrig > 0.35f
+            val l2Changed = l2Now != analogL2Down
+            val r2Changed = r2Now != analogR2Down
+            analogL2Down = l2Now
+            analogR2Down = r2Now
+            _livePadState.update { state ->
+                val updatedButtons = if (l2Changed || r2Changed) {
+                    state.pressedButtons.toMutableSet().apply {
+                        if (l2Changed) { if (l2Now) add("L2") else remove("L2") }
+                        if (r2Changed) { if (r2Now) add("R2") else remove("R2") }
+                    }
+                } else {
+                    state.pressedButtons
+                }
+                state.copy(
+                    pressedButtons = updatedButtons,
+                    analogX = lx,
+                    analogY = ly,
+                    analogRx = rx,
+                    analogRy = ry,
+                    hatX = hx,
+                    hatY = hy
+                )
+            }
             return true
         }
         return super.onGenericMotionEvent(event)

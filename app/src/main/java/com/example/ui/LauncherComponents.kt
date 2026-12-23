@@ -39,8 +39,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.DeviceHardwareProfile
 import com.example.data.EngineStatus
 import com.example.data.GamepadLiveState
+import com.example.data.GpuFamily
 import com.example.ui.theme.GothamGold
 import com.example.ui.theme.GothamGoldBorder
 import com.example.ui.theme.GothamNavy
@@ -275,11 +277,17 @@ fun LiveGamepadTesterCard(liveState: GamepadLiveState) {
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Analog: X=%.2f  Y=%.2f".format(liveState.analogX, liveState.analogY),
+                    text = "Analog Kiri: X=%.2f  Y=%.2f".format(liveState.analogX, liveState.analogY),
                     style = MaterialTheme.typography.labelSmall,
                     color = GothamTextSecondary
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "Analog Kanan: X=%.2f  Y=%.2f".format(liveState.analogRx, liveState.analogRy),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GothamTextSecondary
+                )
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = "D-Pad Hat: X=%.1f  Y=%.1f".format(liveState.hatX, liveState.hatY),
                     style = MaterialTheme.typography.labelSmall,
@@ -320,21 +328,38 @@ fun LiveGamepadTesterCard(liveState: GamepadLiveState) {
 }
 
 @Composable
-fun MaliWarningCard() {
+fun GpuDriverInfoCard(profile: DeviceHardwareProfile) {
+    val (accent, icon, message) = when (profile.gpuFamily) {
+        GpuFamily.ADRENO -> Triple(
+            StatusSuccess,
+            Icons.Rounded.CheckCircle,
+            "Perangkat ini memakai GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}). Driver sistem bawaan stabil untuk OpenGL ES ${profile.glesVersion}, dan perangkat Adreno juga mendukung custom driver Turnip (.zip/.adpkg)."
+        )
+        GpuFamily.MALI -> Triple(
+            StatusWarning,
+            Icons.Rounded.Warning,
+            "Perangkat ini memakai GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}). Gunakan 'System GPU Driver (Default)' agar OpenGL ES ${profile.glesVersion} stabil. Driver custom .zip/.adpkg (Turnip) hanya untuk perangkat Snapdragon Adreno."
+        )
+        else -> Triple(
+            StatusInfo,
+            Icons.Rounded.Info,
+            "Perangkat ini memakai GPU ${profile.gpuName}. Gunakan 'System GPU Driver (Default)' agar OpenGL ES ${profile.glesVersion} berjalan optimal. Driver custom .zip/.adpkg (Turnip) umumnya hanya untuk perangkat Snapdragon Adreno."
+        )
+    }
     GothamCard(
-        borderColor = StatusWarning.copy(alpha = 0.5f),
+        borderColor = accent.copy(alpha = 0.5f),
         backgroundColor = GothamSurfaceElevated.copy(alpha = 0.90f)
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Icon(
-                imageVector = Icons.Rounded.Warning,
+                imageVector = icon,
                 contentDescription = null,
-                tint = StatusWarning,
+                tint = accent,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.width(10.dp))
             Text(
-                text = "Advan X1 menggunakan GPU Mali-G57 (MediaTek Helio G100). Gunakan 'System Mali-G57 (Default)' agar OpenGL ES 3.0 stabil. Driver custom .zip/.adpkg (Turnip) hanya untuk perangkat Snapdragon Adreno.",
+                text = message,
                 style = MaterialTheme.typography.bodySmall,
                 color = GothamTextSecondary
             )

@@ -10,6 +10,7 @@ import com.example.data.DeviceTier
 import com.example.data.DriverEntry
 import com.example.data.EngineStatus
 import com.example.data.GamepadDeviceInfo
+import com.example.data.GpuFamily
 import com.example.data.GraphicsSettings
 import com.example.data.ImportResult
 import com.example.data.ImportedGame
@@ -53,6 +54,9 @@ data class LauncherUiState(
         glesMajor = 3,
         glesVersion = "3.0",
         socHint = "unknown",
+        gpuName = "Mendeteksi GPU...",
+        gpuVendor = "",
+        gpuFamily = GpuFamily.OTHER,
         recommendedFboWidth = 1280,
         recommendedFboHeight = 896,
         summary = "Mendeteksi spesifikasi perangkat..."
@@ -154,7 +158,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
                 softwareSkinning = true,
                 cacheIsoInRam = false
             )
-            else -> current.copy( // balanced (Advan X1 / Helio G100 / Mali-G57 optimal for PS2)
+            else -> current.copy( // balanced (optimal mid-range PS2 profile)
                 resolution = "640x448",
                 frameskip = "auto",
                 renderingMode = "Buffered rendering",
@@ -178,6 +182,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
     }
 
     fun importGame(uri: Uri) {
+        if (_uiState.value.importProgress != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(importProgress = 0, importLabel = "Memvalidasi & menyalin game PS2...") }
             val result = withContext(Dispatchers.IO) {
@@ -202,6 +207,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
     }
 
     fun importBios(uri: Uri) {
+        if (_uiState.value.importProgress != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(importProgress = 0, importLabel = "Mengimpor BIOS PS2...") }
             val result = withContext(Dispatchers.IO) {
@@ -260,7 +266,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
     }
 
     fun migrateGame(game: ImportedGame) {
-        if (!game.isSlowStorage) return
+        if (!game.isSlowStorage || _uiState.value.importProgress != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(importProgress = 0, importLabel = "Memindahkan ke penyimpanan cepat...") }
             val result = withContext(Dispatchers.IO) {
@@ -306,6 +312,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
     }
 
     fun importDriver(uri: Uri) {
+        if (_uiState.value.importProgress != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(importProgress = 0, importLabel = "Mengimpor custom driver...") }
             val result = withContext(Dispatchers.IO) {

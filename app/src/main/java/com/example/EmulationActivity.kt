@@ -119,6 +119,9 @@ class EmulationActivity : ComponentActivity() {
 
     private var glView: GLSurfaceView? = null
     private var engineRunning = false
+    private var isMenuOpen = false
+    private var analogL2Pressed = false
+    private var analogR2Pressed = false
     private var onMenuToggleRequested: (() -> Unit)? = null
     private var onInputPreviewUpdate: ((String) -> Unit)? = null
 
@@ -248,7 +251,12 @@ class EmulationActivity : ComponentActivity() {
                 var currentFps by remember { mutableIntStateOf(0) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol atau analog untuk menguji") }
 
-                onMenuToggleRequested = { showMenu = !showMenu }
+                onMenuToggleRequested = {
+                    val next = !showMenu
+                    showMenu = next
+                    isMenuOpen = next
+                    if (engineRunning) LibretroNative.setPaused(next)
+                }
                 onInputPreviewUpdate = { label -> lastInputLabel = label }
 
                 Box(
@@ -405,6 +413,7 @@ class EmulationActivity : ComponentActivity() {
                         IconButton(
                             onClick = {
                                 if (engineRunning) LibretroNative.setPaused(true)
+                                isMenuOpen = true
                                 showMenu = true
                             },
                             modifier = Modifier
@@ -423,6 +432,7 @@ class EmulationActivity : ComponentActivity() {
                         AlertDialog(
                             onDismissRequest = {
                                 showMenu = false
+                                isMenuOpen = false
                                 if (engineRunning) LibretroNative.setPaused(false)
                             },
                             containerColor = GothamSurfaceElevated,
@@ -483,6 +493,7 @@ class EmulationActivity : ComponentActivity() {
                                             onClick = {
                                                 LibretroNative.resetGame()
                                                 showMenu = false
+                                                isMenuOpen = false
                                                 LibretroNative.setPaused(false)
                                             },
                                             modifier = Modifier.fillMaxWidth()
@@ -504,6 +515,7 @@ class EmulationActivity : ComponentActivity() {
                                 Button(
                                     onClick = {
                                         showMenu = false
+                                        isMenuOpen = false
                                         if (engineRunning) LibretroNative.setPaused(false)
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = GothamGold, contentColor = GothamNavy)
@@ -512,7 +524,10 @@ class EmulationActivity : ComponentActivity() {
                                 }
                             },
                             dismissButton = {
-                                OutlinedButton(onClick = { finish() }) {
+                                OutlinedButton(onClick = {
+                                    isMenuOpen = false
+                                    finish()
+                                }) {
                                     Text(stringResource(R.string.action_exit_launcher), color = GothamTextSecondary)
                                 }
                             }
@@ -582,6 +597,9 @@ class EmulationActivity : ComponentActivity() {
             val rTrigger = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
                 .coerceAtLeast(event.getAxisValue(MotionEvent.AXIS_GAS))
 
+            val l2Now = lTrigger > 0.35f
+            val r2Now = rTrigger > 0.35f
+
             if (engineRunning) {
                 LibretroNative.setAnalog(ax, ay)
                 LibretroNative.setRightAnalog(rAx, rAy)
@@ -589,8 +607,14 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setButton(LibretroNative.BTN_RIGHT, hatX > 0.5f)
                 LibretroNative.setButton(LibretroNative.BTN_UP, hatY < -0.5f)
                 LibretroNative.setButton(LibretroNative.BTN_DOWN, hatY > 0.5f)
-                if (lTrigger > 0.05f) LibretroNative.setButton(LibretroNative.BTN_L2, lTrigger > 0.35f)
-                if (rTrigger > 0.05f) LibretroNative.setButton(LibretroNative.BTN_R2, rTrigger > 0.35f)
+                if (l2Now != analogL2Pressed) {
+                    analogL2Pressed = l2Now
+                    LibretroNative.setButton(LibretroNative.BTN_L2, l2Now)
+                }
+                if (r2Now != analogR2Pressed) {
+                    analogR2Pressed = r2Now
+                    LibretroNative.setButton(LibretroNative.BTN_R2, r2Now)
+                }
             } else {
                 onInputPreviewUpdate?.invoke("Gamepad Analog: L=(%.2f, %.2f) R=(%.2f, %.2f)".format(lx, ly, rx, ry))
             }
@@ -638,19 +662,18 @@ class EmulationActivity : ComponentActivity() {
         super.onResume()
         hideSystemBars()
         glView?.onResume()
-        if (engineRunning) LibretroNative.setPaused(false)
+        if (engineRunning && !isMenuOpen) LibretroNative.setPaused(false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        isMenuOpen = false
         if (engineRunning) {
             engineRunning = false
-            val view = glView
-            if (view != null) {
-                view.queueEvent { LibretroNative.shutdown() }
-            } else {
-                LibretroNative.shutdown()
-            }
+            LibretroNative.setPaused(true)
+            glView?.onPause()
+            LibretroNative.shutdown()
         }
+        glView = null
     }
 }
