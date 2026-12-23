@@ -59,16 +59,24 @@ jobs:
           fi
 
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "Using sdkmanager: $SDKMANAGER"
 
-          # Accept SDK licenses safely without triggering SIGPIPE from `yes`
+          # Accept SDK licenses safely without SIGPIPE from `yes`
           set +o pipefail
           yes 2>/dev/null | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           set -o pipefail
 
-          # Reuse any pre-installed NDK (26/27/28) or install 27.2.12479018
+          # Reuse any valid pre-installed NDK (must contain source.properties) or install 27.2.12479018
           DETECTED_NDK=""
           if [ -d "$SDK_ROOT/ndk" ]; then
-            DETECTED_NDK="$(ls -1 "$SDK_ROOT/ndk" 2>/dev/null | sort -V | tail -n 1 || true)"
+            for dir in "$SDK_ROOT/ndk"/*; do
+              if [ -d "$dir" ] && [ -f "$dir/source.properties" ]; then
+                name="$(basename "$dir")"
+                if [ -z "$DETECTED_NDK" ] || [ "$(printf '%s\n%s\n' "$DETECTED_NDK" "$name" | sort -V | tail -n 1)" = "$name" ]; then
+                  DETECTED_NDK="$name"
+                fi
+              fi
+            done
           fi
           if [ -z "$DETECTED_NDK" ]; then
             echo "No pre-installed NDK found; installing ndk;27.2.12479018..."
@@ -78,10 +86,17 @@ jobs:
           echo "Using NDK: $DETECTED_NDK"
           echo "ANDROID_NDK_VERSION=$DETECTED_NDK" >> "$GITHUB_ENV"
 
-          # Reuse any pre-installed CMake >= 3.22.1 or install 3.22.1
+          # Reuse any valid pre-installed CMake (must contain bin/cmake) or install 3.22.1
           DETECTED_CMAKE=""
           if [ -d "$SDK_ROOT/cmake" ]; then
-            DETECTED_CMAKE="$(ls -1 "$SDK_ROOT/cmake" 2>/dev/null | sort -V | tail -n 1 || true)"
+            for dir in "$SDK_ROOT/cmake"/*; do
+              if [ -d "$dir" ] && [ -x "$dir/bin/cmake" ]; then
+                name="$(basename "$dir")"
+                if [ -z "$DETECTED_CMAKE" ] || [ "$(printf '%s\n%s\n' "$DETECTED_CMAKE" "$name" | sort -V | tail -n 1)" = "$name" ]; then
+                  DETECTED_CMAKE="$name"
+                fi
+              fi
+            done
           fi
           if [ -z "$DETECTED_CMAKE" ]; then
             echo "No pre-installed CMake found; installing cmake;3.22.1..."
@@ -91,18 +106,26 @@ jobs:
           echo "Using CMake: $DETECTED_CMAKE"
           echo "CMAKE_VERSION=$DETECTED_CMAKE" >> "$GITHUB_ENV"
 
-          # Ensure required Android platform & build-tools are present
+          # Ensure required build-tools and Android platforms (36 for Robolectric, 37 for compileSdk)
+          if [ ! -d "$SDK_ROOT/build-tools/36.0.0" ]; then
+            "$SDKMANAGER" --install "build-tools;36.0.0" || true
+          fi
           if [ ! -d "$SDK_ROOT/platforms/android-36" ]; then
-            "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" || true
+            "$SDKMANAGER" --install "platforms;android-36" || true
           fi
           if [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
             if ! "$SDKMANAGER" --install "platforms;android-37"; then
-              echo "::warning::platforms;android-37 install returned non-zero; trying platforms;android-37.0..."
-              "$SDKMANAGER" --install "platforms;android-37.0" || true
+              echo "::warning::platforms;android-37 unavailable on default channel; trying platforms;android-37.0 and preview channel..."
+              "$SDKMANAGER" --install "platforms;android-37.0" || \
+              "$SDKMANAGER" --channel=1 --install "platforms;android-37" || \
+              "$SDKMANAGER" --channel=1 --install "platforms;android-37.0" || true
             fi
           fi
+
           echo "Installed platforms:"
           ls -1 "$SDK_ROOT/platforms" 2>/dev/null || true
+          echo "Installed build-tools:"
+          ls -1 "$SDK_ROOT/build-tools" 2>/dev/null || true
 
       - name: Download PS2 Libretro Cores (ARM64)
         shell: bash
@@ -137,7 +160,6 @@ jobs:
             mkdir -p "$tmp_dir"
             unzip -oq "$zip_path" -d "$tmp_dir" || true
 
-            # Avoid `find | head` SIGPIPE under pipefail by reading into a variable first
             local so_list so_file
             so_list="$(find "$tmp_dir" -type f -name "*.so" 2>/dev/null || true)"
             so_file="${so_list%%$'\n'*}"
@@ -183,7 +205,8 @@ jobs:
               fi
               if [ -n "$(ls -A "$src_dir" 2>/dev/null || true)" ]; then
                 cp -r "$src_dir"/. app/src/main/assets/system/pcsx2/
-                ls -lh app/src/main/assets/system/pcsx2/ | head -n 20 || true
+                echo "Copied PCSX2 system entries:"
+                ls -1 app/src/main/assets/system/pcsx2/ || true
               else
                 echo "::warning::LRPS2.zip extracted empty directory"
               fi
@@ -210,28 +233,22 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Setup Gradle Cache
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: wrapper
-
-      - name: Ensure Gradle Wrapper Executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            sed -i 's/\r$//' gradlew || true
-          fi
+          gradle-version: '9.3.1'
+          validate-wrappers: false
 
       - name: Run Unit Tests
         shell: bash
         run: |
           set -euo pipefail
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+          if command -v gradle >/dev/null 2>&1; then
+            gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace
           else
-            gradle :app:testDebugUnitTest --no-daemon --stacktrace
+            chmod +x gradlew
+            sed -i 's/\r$//' gradlew || true
+            ./gradlew :app:testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace
           fi
 
       - name: Build ARM64 PS2 Debug APK
@@ -241,10 +258,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -x ./gradlew ]; then
-            ./gradlew assembleDebug --no-daemon --stacktrace
+          if command -v gradle >/dev/null 2>&1; then
+            gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace
           else
-            gradle assembleDebug --no-daemon --stacktrace
+            chmod +x gradlew
+            sed -i 's/\r$//' gradlew || true
+            ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace
           fi
 
       - name: Rename & Verify Output APK
@@ -266,11 +285,13 @@ jobs:
           ls -lh "$DEST_APK"
 
           echo "Verifying native ARM64 libraries inside APK..."
-          if ! unzip -l "$DEST_APK" | grep -q "lib/arm64-v8a/libretrobridge.so"; then
+          APK_CONTENTS="$(unzip -l "$DEST_APK" || true)"
+          if ! grep -q "lib/arm64-v8a/libretrobridge.so" <<< "$APK_CONTENTS"; then
             echo "::error::Missing lib/arm64-v8a/libretrobridge.so inside built APK"
+            echo "$APK_CONTENTS"
             exit 1
           fi
-          unzip -l "$DEST_APK" | grep "lib/arm64-v8a/" || true
+          grep "lib/arm64-v8a/" <<< "$APK_CONTENTS" || true
 
       - name: Upload ARM64 PS2 APK
         uses: actions/upload-artifact@v4
