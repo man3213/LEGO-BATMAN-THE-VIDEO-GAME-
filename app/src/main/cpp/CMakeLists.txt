@@ -9,7 +9,8 @@ add_library(retrobridge SHARED
 )
 
 target_compile_options(retrobridge PRIVATE
-    -O2
+    -O3
+    -DNDEBUG
     -fno-exceptions
     -fno-rtti
     -ffunction-sections
@@ -19,6 +20,7 @@ target_compile_options(retrobridge PRIVATE
 
 target_link_options(retrobridge PRIVATE
     -Wl,--gc-sections
+    -Wl,--as-needed
     -Wl,-z,max-page-size=16384
 )
 

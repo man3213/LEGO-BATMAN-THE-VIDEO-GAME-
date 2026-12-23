@@ -24,7 +24,7 @@ android {
     if (System.getenv("ENABLE_NATIVE_BUILD") == "true") {
       externalNativeBuild {
         cmake {
-          cppFlags += listOf("-std=c++17", "-O2", "-fvisibility=hidden")
+          cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG", "-fvisibility=hidden")
         }
       }
       if (System.getenv("ENABLE_ABI_SPLITS") != "true") {

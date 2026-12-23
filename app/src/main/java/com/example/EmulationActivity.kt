@@ -1,7 +1,9 @@
 package com.example
 
+import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.os.Process
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -44,10 +46,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,7 +88,9 @@ import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import java.io.File
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -132,6 +138,7 @@ class EmulationActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setBackgroundDrawable(null)
         hideSystemBars()
 
         val previewMode = intent.getBooleanExtra(EXTRA_PREVIEW_MODE, false)
@@ -230,7 +237,7 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
                 LibretroNative.setCoreVar(
                     "pcsx2_blending_accuracy",
-                    if (renderingMode.contains("skip", ignoreCase = true)) "minimum" else "basic"
+                    if (!disableSlowEffects && resW >= 1280) "medium" else "basic"
                 )
                 LibretroNative.setCoreVar("pcsx2_widescreen_hint", if (aspectMode == 0) "enabled" else "disabled")
             } catch (t: Throwable) {
@@ -265,49 +272,19 @@ class EmulationActivity : ComponentActivity() {
                         .background(Color.Black)
                 ) {
                     if (canRunNative && engineRunning) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                GLSurfaceView(ctx).apply {
-                                    setEGLContextClientVersion(deviceProfile.glesMajor)
-                                    preserveEGLContextOnPause = true
-                                    setRenderer(object : GLSurfaceView.Renderer {
-                                        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-                                            val ok = LibretroNative.onSurfaceCreated()
-                                            if (!ok) {
-                                                val err = LibretroNative.getLastError()
-                                                runOnUiThread {
-                                                    Toast.makeText(
-                                                        ctx,
-                                                        if (err.isNotBlank()) err else "Gagal memuat game PS2!",
-                                                        Toast.LENGTH_LONG
-                                                    ).show()
-                                                    finish()
-                                                }
-                                            }
-                                        }
-
-                                        override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
-                                            LibretroNative.onSurfaceChanged(w, h)
-                                        }
-
-                                        override fun onDrawFrame(gl: GL10?) {
-                                            LibretroNative.onDrawFrame()
-                                            val now = System.nanoTime()
-                                            if (fpsLastTimeNs == 0L) fpsLastTimeNs = now
-                                            fpsFrameCount++
-                                            val elapsed = now - fpsLastTimeNs
-                                            if (elapsed >= 1_000_000_000L) {
-                                                val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()
-                                                fpsFrameCount = 0
-                                                fpsLastTimeNs = now
-                                                runOnUiThread { currentFps = measured }
-                                            }
-                                        }
-                                    })
-                                    renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-                                    glView = this
-                                }
+                        EmulationSurface(
+                            glesMajor = deviceProfile.glesMajor,
+                            onViewCreated = { glView = it },
+                            onFpsMeasured = { measured ->
+                                if (showFps) currentFps = measured
+                            },
+                            onFatalError = { err ->
+                                Toast.makeText(
+                                    this@EmulationActivity,
+                                    if (err.isNotBlank()) err else "Gagal memuat game PS2!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                finish()
                             }
                         )
                     } else {
@@ -663,6 +640,108 @@ class EmulationActivity : ComponentActivity() {
         hideSystemBars()
         glView?.onResume()
         if (engineRunning && !isMenuOpen) LibretroNative.setPaused(false)
+    }
+
+    @Composable
+    private fun EmulationSurface(
+        glesMajor: Int,
+        onViewCreated: (GLSurfaceView) -> Unit,
+        onFpsMeasured: (Int) -> Unit,
+        onFatalError: (String) -> Unit
+    ) {
+        val currentOnFpsMeasured by rememberUpdatedState(onFpsMeasured)
+        val currentOnFatalError by rememberUpdatedState(onFatalError)
+        val currentOnViewCreated by rememberUpdatedState(onViewCreated)
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                GLSurfaceView(ctx).apply {
+                    setEGLContextClientVersion(glesMajor)
+                    holder.setFormat(PixelFormat.RGBX_8888)
+                    setEGLConfigChooser(TrueColorConfigChooser(glesMajor))
+                    preserveEGLContextOnPause = true
+                    setRenderer(object : GLSurfaceView.Renderer {
+                        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                            try {
+                                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                            } catch (_: Throwable) {
+                            }
+                            val ok = LibretroNative.onSurfaceCreated()
+                            if (!ok) {
+                                val err = LibretroNative.getLastError()
+                                runOnUiThread { currentOnFatalError(err) }
+                            }
+                        }
+
+                        override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+                            LibretroNative.onSurfaceChanged(w, h)
+                        }
+
+                        override fun onDrawFrame(gl: GL10?) {
+                            LibretroNative.onDrawFrame()
+                            val now = System.nanoTime()
+                            if (fpsLastTimeNs == 0L) fpsLastTimeNs = now
+                            fpsFrameCount++
+                            val elapsed = now - fpsLastTimeNs
+                            if (elapsed >= 1_000_000_000L) {
+                                val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()
+                                fpsFrameCount = 0
+                                fpsLastTimeNs = now
+                                runOnUiThread { currentOnFpsMeasured(measured) }
+                            }
+                        }
+                    })
+                    renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                    currentOnViewCreated(this)
+                }
+            }
+        )
+    }
+
+    /**
+     * Picks an 8-bit-per-channel true-color EGL config with zero window depth/stencil
+     * to eliminate 16-bit RGB_565 color banding and save TBDR memory bandwidth (the core
+     * owns depth/stencil on its offscreen FBO). Safely falls back on unusual GPUs.
+     */
+    private class TrueColorConfigChooser(private val glesMajor: Int) : GLSurfaceView.EGLConfigChooser {
+        override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
+            val renderableType = if (glesMajor >= 3) 0x00000040 else 0x00000004
+            val candidates = listOf(
+                intArrayOf(8, 8, 8, 8, 0, 0),
+                intArrayOf(8, 8, 8, 0, 0, 0),
+                intArrayOf(8, 8, 8, 8, 16, 0),
+                intArrayOf(5, 6, 5, 0, 0, 0)
+            )
+            val numConfig = IntArray(1)
+            val configs = arrayOfNulls<EGLConfig>(1)
+            for (spec in candidates) {
+                val attribs = intArrayOf(
+                    EGL10.EGL_RENDERABLE_TYPE, renderableType,
+                    EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+                    EGL10.EGL_RED_SIZE, spec[0],
+                    EGL10.EGL_GREEN_SIZE, spec[1],
+                    EGL10.EGL_BLUE_SIZE, spec[2],
+                    EGL10.EGL_ALPHA_SIZE, spec[3],
+                    EGL10.EGL_DEPTH_SIZE, spec[4],
+                    EGL10.EGL_STENCIL_SIZE, spec[5],
+                    EGL10.EGL_NONE
+                )
+                if (egl.eglChooseConfig(display, attribs, configs, 1, numConfig) && numConfig[0] > 0) {
+                    val chosen = configs[0]
+                    if (chosen != null) return chosen
+                }
+            }
+            val fallbackAttribs = intArrayOf(
+                EGL10.EGL_RENDERABLE_TYPE, renderableType,
+                EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+                EGL10.EGL_NONE
+            )
+            if (egl.eglChooseConfig(display, fallbackAttribs, configs, 1, numConfig) && numConfig[0] > 0) {
+                val chosen = configs[0]
+                if (chosen != null) return chosen
+            }
+            throw IllegalArgumentException("No compatible EGLConfig found for PS2 renderer")
+        }
     }
 
     override fun onDestroy() {
