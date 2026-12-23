@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0C172B</color>
+    <color name="gotham_bg_deep">#071022</color>
+    <color name="gotham_surface">#0F1E3A</color>
+    <color name="gotham_gold">#FFD54F</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

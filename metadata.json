@@ -1,0 +1,8 @@
+{
+  "name": "Lego Batman The video game",
+  "description": "Landscape ARM64 PS2 game launcher locked to LEGO Batman: The Videogame (SLUS-21785 / SLES-55135 / SLPS-25908) with PS2 BIOS manager, PCEE2/Play! Libretro bridge, low-latency audio, custom driver manager, Bluetooth gamepad tester, virtual DualShock 2 controls, and GitHub Actions APK build workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

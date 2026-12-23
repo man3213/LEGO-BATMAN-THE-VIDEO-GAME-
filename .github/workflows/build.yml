@@ -1,0 +1,176 @@
+name: Build Lego Batman The Video Game PS2 APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure Android SDK, NDK & CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found, downloading latest command-line tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o cmdtools.zip
+            unzip -q cmdtools.zip -d cmdtools_tmp
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv cmdtools_tmp/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf cmdtools.zip cmdtools_tmp
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+
+          DETECTED_NDK=""
+          if [ -d "$SDK_ROOT/ndk" ]; then
+            DETECTED_NDK="$(ls -1 "$SDK_ROOT/ndk" | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$DETECTED_NDK" ]; then
+            echo "No pre-installed NDK found; installing NDK 27.2.12479018..."
+            "$SDKMANAGER" --install "ndk;27.2.12479018"
+            DETECTED_NDK="27.2.12479018"
+          fi
+          echo "Using NDK: $DETECTED_NDK"
+          echo "ANDROID_NDK_VERSION=$DETECTED_NDK" >> "$GITHUB_ENV"
+
+          if [ ! -d "$SDK_ROOT/cmake/3.22.1" ]; then
+            "$SDKMANAGER" --install "cmake;3.22.1"
+          fi
+
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" || true
+          "$SDKMANAGER" --install "platforms;android-37" || true
+
+      - name: Download PS2 Libretro Cores (ARM64) & System Assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p app/src/main/assets/system/pcsx2/bios
+
+          download_core() {
+            local archive_name="$1"
+            local out_name="$2"
+            local url="https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/${archive_name}"
+            echo "Downloading ${archive_name} for arm64-v8a..."
+            if curl -fSL --retry 4 --retry-delay 3 -A "Mozilla/5.0" "$url" -o "core_${out_name}.zip"; then
+              rm -rf "tmp_${out_name}"
+              unzip -oq "core_${out_name}.zip" -d "tmp_${out_name}"
+              local so_file
+              so_file="$(find "tmp_${out_name}" -name "*.so" | head -n 1 || true)"
+              if [ -n "$so_file" ]; then
+                cp "$so_file" "app/src/main/jniLibs/arm64-v8a/${out_name}"
+                ls -lh "app/src/main/jniLibs/arm64-v8a/${out_name}"
+              else
+                echo "::warning::No .so found inside ${archive_name}"
+              fi
+              rm -rf "tmp_${out_name}" "core_${out_name}.zip"
+            else
+              echo "::warning::Failed to download ${archive_name}"
+            fi
+          }
+
+          # Primary BIOS-backed PCSX2 ARM64 core + HLE Play! ARM64 fallback core
+          download_core "pcee2_libretro_android.so.zip" "libpcee2_libretro.so"
+          download_core "play_libretro_android.so.zip" "libplay_libretro.so"
+
+          echo "Downloading PCSX2/LRPS2 system resources (GameIndex.yaml & shaders)..."
+          if curl -fSL --retry 4 --retry-delay 3 -A "Mozilla/5.0" "https://buildbot.libretro.com/assets/system/LRPS2.zip" -o lrps2_assets.zip; then
+            unzip -oq lrps2_assets.zip -d tmp_assets
+            if [ -d "tmp_assets/pcsx2" ]; then
+              cp -r tmp_assets/pcsx2/* app/src/main/assets/system/pcsx2/
+            else
+              cp -r tmp_assets/* app/src/main/assets/system/pcsx2/
+            fi
+            rm -rf tmp_assets lrps2_assets.zip
+            ls -lh app/src/main/assets/system/pcsx2/ | head -n 20
+          else
+            echo "::warning::Failed to download LRPS2.zip system assets"
+          fi
+
+          echo "TARGET_ABIS=arm64-v8a" >> "$GITHUB_ENV"
+          echo "Enabled ABI: arm64-v8a"
+
+      - name: Generate Debug Keystore for CI Signing
+        shell: bash
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build ARM64 PS2 Debug APK
+        env:
+          ENABLE_NATIVE_BUILD: "true"
+          ENABLE_ABI_SPLITS: "false"
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename Output APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="app/build/outputs/apk/renamed"
+          mkdir -p "$OUT_DIR"
+          for f in app/build/outputs/apk/debug/*debug*.apk; do
+            if [ -f "$f" ]; then
+              cp "$f" "$OUT_DIR/Lego Batman The Video Game PS2 (arm64-v8a).apk"
+              break
+            fi
+          done
+          ls -lh "$OUT_DIR"/*.apk
+
+      - name: Upload ARM64 PS2 APK
+        uses: actions/upload-artifact@v4
+        if: hashFiles('app/build/outputs/apk/renamed/*.apk') != ''
+        with:
+          name: Lego Batman The Video Game PS2 (arm64-v8a)
+          path: app/build/outputs/apk/renamed/Lego Batman The Video Game PS2 (arm64-v8a).apk
+          retention-days: 30

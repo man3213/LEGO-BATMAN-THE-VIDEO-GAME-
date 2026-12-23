@@ -1,0 +1,1917 @@
+Mantap! Berikut proyek lengkap **LEGO Batman PSP Launcher (Android ARM64)** yang sudah siap langsung di-*push* ke GitHub dan otomatis dirakit menjadi **`.apk`** oleh server **GitHub Actions** (tanpa perlu PC).
+
+Di dalamnya sudah terpasang:
+1. **Logo APK & Background UI** menggunakan 2 gambar **LEGO Batman** yang Anda unggah.
+2. **Mesin Penerjemah PSP ARM64 (`PPSSPP` Libretro Core)** + aset sistemnya (`PPSSPP.zip`) yang otomatis diunduh & disatukan ke dalam `.apk` saat build di GitHub.
+3. **4 Fitur UI Lengkap:** Tambah File Game (`.iso`/`.cso`), Pengaturan Grafik (optimal untuk **Advan X1 Helio G100 / Mali-G57**), Custom Driver Manager, dan Mode Gamepad Bluetooth (+ kontrol sentuh di layar).
+
+---
+
+### Persiapan 2 Gambar Anda (Wajib Diunggah ke Repo)
+Simpan kedua gambar yang Anda kirim tadi di HP dengan nama berikut agar otomatis terbaca sebagai Logo APK & Background UI:
+1. **Gambar 2 (Poster portrait bertuliskan *LEGO BATMAN THE VIDEOGAME*)** $\rightarrow$ beri nama **`ic_app_logo.jpg`** (untuk **Logo/Ikon APK** & header).
+2. **Gambar 1 (Landscape Batman & Robin di depan bulan)** $\rightarrow$ beri nama **`bg_launcher.jpg`** (untuk **Background UI**).
+
+---
+
+### Struktur Folder Proyek di GitHub
+Buat struktur file berikut di repository GitHub Anda:
+
+```text
+├── .github/
+│   └── workflows/
+│       └── build.yml
+├── gradle.properties
+├── settings.gradle.kts
+├── build.gradle.kts
+└── app/
+    ├── build.gradle.kts
+    └── src/
+        └── main/
+            ├── AndroidManifest.xml
+            ├── cpp/
+            │   ├── CMakeLists.txt
+            │   ├── libretro.h
+            │   └── libretro_bridge.cpp
+            ├── java/com/legobatman/psplauncher/
+            │   ├── MainActivity.kt
+            │   ├── EmulationActivity.kt
+            │   ├── data/LauncherModels.kt
+            │   ├── nativebridge/LibretroNative.kt
+            │   └── ui/VirtualPadOverlay.kt
+            └── res/
+                ├── drawable/
+                │   ├── ic_app_logo.jpg   <-- upload gambar 2 Anda ke sini
+                │   └── bg_launcher.jpg   <-- upload gambar 1 Anda ke sini
+                ├── mipmap-anydpi-v26/
+                │   ├── ic_launcher.xml
+                │   └── ic_launcher_round.xml
+                └── values/
+                    ├── colors.xml
+                    └── strings.xml
+```
+
+---
+
+### 1. File Root & Build GitHub Actions
+
+#### `.github/workflows/build.yml`
+```yaml
+name: Build LEGO Batman PSP Launcher APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 34, NDK & CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - name: Download PPSSPP Libretro Core (arm64-v8a) & System Assets
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p app/src/main/assets/system/PPSSPP
+
+          curl -fL "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/ppsspp_libretro_android.so.zip" -o ppsspp_core.zip
+          unzip -o ppsspp_core.zip -d tmp_core
+          find tmp_core -name "*.so" -exec cp {} app/src/main/jniLibs/arm64-v8a/libppsspp_libretro.so \;
+
+          curl -fL "https://buildbot.libretro.com/assets/system/PPSSPP.zip" -o ppsspp_assets.zip
+          unzip -o ppsspp_assets.zip -d tmp_assets
+          if [ -d "tmp_assets/PPSSPP" ]; then
+            cp -r tmp_assets/PPSSPP/* app/src/main/assets/system/PPSSPP/
+          else
+            cp -r tmp_assets/* app/src/main/assets/system/PPSSPP/
+          fi
+          rm -rf tmp_core tmp_assets ppsspp_core.zip ppsspp_assets.zip
+
+      - name: Ensure Fallback Logo & Background If Missing
+        run: |
+          mkdir -p app/src/main/res/drawable
+          python3 - << 'EOF'
+          import os, glob
+          has_logo = glob.glob("app/src/main/res/drawable/ic_app_logo.*")
+          has_bg = glob.glob("app/src/main/res/drawable/bg_launcher.*")
+          if not has_logo or not has_bg:
+              import zlib, struct
+              def make_png(path, w, h, rgba):
+                  raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
+                  def chunk(t, d):
+                      return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+                  png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+                  with open(path, "wb") as f: f.write(png)
+              if not has_logo: make_png("app/src/main/res/drawable/ic_app_logo.png", 256, 256, (25, 45, 90, 255))
+              if not has_bg: make_png("app/src/main/res/drawable/bg_launcher.png", 640, 360, (10, 18, 36, 255))
+          EOF
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LegoBatman-PSP-Launcher-arm64
+          path: app/build/outputs/apk/debug/app-debug.apk
+```
+
+#### `gradle.properties`
+```properties
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+```
+
+#### `settings.gradle.kts`
+```kotlin
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "LegoBatmanLauncher"
+include(":app")
+```
+
+#### `build.gradle.kts`
+```kotlin
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+}
+```
+
+---
+
+### 2. Konfigurasi Module `app/` & Resources
+
+#### `app/build.gradle.kts`
+```kotlin
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.legobatman.psplauncher"
+    compileSdk = 34
+    ndkVersion = "26.3.11579264"
+
+    defaultConfig {
+        applicationId = "com.legobatman.psplauncher"
+        minSdk = 27
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17 -O2"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.datastore:datastore-preferences:1.1.1")
+}
+```
+
+#### `app/src/main/AndroidManifest.xml`
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <application
+        android:allowBackup="true"
+        android:extractNativeLibs="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".EmulationActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|gamepad"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+    </application>
+</manifest>
+```
+
+#### `app/src/main/res/values/colors.xml`
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0C172B</color>
+</resources>
+```
+
+#### `app/src/main/res/values/strings.xml`
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LEGO Batman PSP</string>
+</resources>
+```
+
+#### `app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml`
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_app_logo" />
+</adaptive-icon>
+```
+
+#### `app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml`
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_app_logo" />
+</adaptive-icon>
+```
+
+---
+
+### 3. Lapisan Native C++ (Bridge Libretro + OpenGL ES 3 + AAudio)
+
+#### `app/src/main/cpp/CMakeLists.txt`
+```cmake
+cmake_minimum_required(VERSION 3.22.1)
+project(retrobridge LANGUAGES C CXX)
+
+add_library(retrobridge SHARED
+    libretro_bridge.cpp
+)
+
+target_link_libraries(retrobridge
+    android
+    log
+    EGL
+    GLESv3
+    aaudio
+    dl
+)
+```
+
+#### `app/src/main/cpp/libretro.h`
+```c
+#ifndef LIBRETRO_H__
+#define LIBRETRO_H__
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RETRO_API_VERSION 1
+
+#define RETRO_DEVICE_NONE         0
+#define RETRO_DEVICE_JOYPAD       1
+#define RETRO_DEVICE_ANALOG       5
+
+#define RETRO_DEVICE_ID_JOYPAD_B        0
+#define RETRO_DEVICE_ID_JOYPAD_Y        1
+#define RETRO_DEVICE_ID_JOYPAD_SELECT   2
+#define RETRO_DEVICE_ID_JOYPAD_START    3
+#define RETRO_DEVICE_ID_JOYPAD_UP       4
+#define RETRO_DEVICE_ID_JOYPAD_DOWN     5
+#define RETRO_DEVICE_ID_JOYPAD_LEFT     6
+#define RETRO_DEVICE_ID_JOYPAD_RIGHT    7
+#define RETRO_DEVICE_ID_JOYPAD_A        8
+#define RETRO_DEVICE_ID_JOYPAD_X        9
+#define RETRO_DEVICE_ID_JOYPAD_L       10
+#define RETRO_DEVICE_ID_JOYPAD_R       11
+#define RETRO_DEVICE_ID_JOYPAD_L2      12
+#define RETRO_DEVICE_ID_JOYPAD_R2      13
+
+#define RETRO_DEVICE_INDEX_ANALOG_LEFT   0
+#define RETRO_DEVICE_INDEX_ANALOG_RIGHT  1
+#define RETRO_DEVICE_ID_ANALOG_X         0
+#define RETRO_DEVICE_ID_ANALOG_Y         1
+
+#define RETRO_ENVIRONMENT_GET_OVERSCAN 2
+#define RETRO_ENVIRONMENT_GET_CAN_DUPE 3
+#define RETRO_ENVIRONMENT_SET_MESSAGE 6
+#define RETRO_ENVIRONMENT_SHUTDOWN 7
+#define RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY 9
+#define RETRO_ENVIRONMENT_SET_PIXEL_FORMAT 10
+#define RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS 11
+#define RETRO_ENVIRONMENT_SET_HW_RENDER 14
+#define RETRO_ENVIRONMENT_GET_VARIABLE 15
+#define RETRO_ENVIRONMENT_SET_VARIABLES 16
+#define RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE 17
+#define RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME 18
+#define RETRO_ENVIRONMENT_GET_LOG_INTERFACE 27
+#define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY 31
+#define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO 32
+#define RETRO_ENVIRONMENT_SET_GEOMETRY 37
+#define RETRO_ENVIRONMENT_GET_LANGUAGE 39
+#define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION 52
+
+#define RETRO_HW_FRAME_BUFFER_VALID ((void*)-1)
+
+enum retro_pixel_format {
+    RETRO_PIXEL_FORMAT_0RGB1555 = 0,
+    RETRO_PIXEL_FORMAT_XRGB8888 = 1,
+    RETRO_PIXEL_FORMAT_RGB565   = 2
+};
+
+enum retro_hw_context_type {
+    RETRO_HW_CONTEXT_NONE             = 0,
+    RETRO_HW_CONTEXT_OPENGL           = 1,
+    RETRO_HW_CONTEXT_OPENGLES2        = 2,
+    RETRO_HW_CONTEXT_OPENGL_CORE      = 3,
+    RETRO_HW_CONTEXT_OPENGLES3        = 4,
+    RETRO_HW_CONTEXT_OPENGLES_VERSION = 5,
+    RETRO_HW_CONTEXT_VULKAN           = 6
+};
+
+enum retro_log_level {
+    RETRO_LOG_DEBUG = 0,
+    RETRO_LOG_INFO,
+    RETRO_LOG_WARN,
+    RETRO_LOG_ERROR
+};
+
+typedef void (*retro_log_printf_t)(enum retro_log_level level, const char *fmt, ...);
+struct retro_log_callback { retro_log_printf_t log; };
+
+typedef void (*retro_hw_context_reset_t)(void);
+typedef uintptr_t (*retro_hw_get_current_framebuffer_t)(void);
+typedef void (*retro_proc_address_t)(void);
+typedef retro_proc_address_t (*retro_hw_get_proc_address_t)(const char *sym);
+
+struct retro_hw_render_callback {
+    enum retro_hw_context_type context_type;
+    retro_hw_context_reset_t context_reset;
+    retro_hw_get_current_framebuffer_t get_current_framebuffer;
+    retro_hw_get_proc_address_t get_proc_address;
+    bool depth;
+    bool stencil;
+    bool bottom_left_origin;
+    unsigned version_major;
+    unsigned version_minor;
+    bool cache_context;
+    retro_hw_context_reset_t context_destroy;
+    bool debug_context;
+};
+
+struct retro_variable {
+    const char *key;
+    const char *value;
+};
+
+struct retro_game_info {
+    const char *path;
+    const void *data;
+    size_t      size;
+    const char *meta;
+};
+
+struct retro_system_info {
+    const char *library_name;
+    const char *library_version;
+    const char *valid_extensions;
+    bool        need_fullpath;
+    bool        block_extract;
+};
+
+struct retro_game_geometry {
+    unsigned base_width;
+    unsigned base_height;
+    unsigned max_width;
+    unsigned max_height;
+    float    aspect_ratio;
+};
+
+struct retro_system_timing {
+    double fps;
+    double sample_rate;
+};
+
+struct retro_system_av_info {
+    struct retro_game_geometry geometry;
+    struct retro_system_timing timing;
+};
+
+typedef bool (*retro_environment_t)(unsigned cmd, void *data);
+typedef void (*retro_video_refresh_t)(const void *data, unsigned width, unsigned height, size_t pitch);
+typedef void (*retro_audio_sample_t)(int16_t left, int16_t right);
+typedef size_t (*retro_audio_sample_batch_t)(const int16_t *data, size_t frames);
+typedef void (*retro_input_poll_t)(void);
+typedef int16_t (*retro_input_state_t)(unsigned port, unsigned device, unsigned index, unsigned id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+```
+
+#### `app/src/main/cpp/libretro_bridge.cpp`
+```cpp
+#include <jni.h>
+#include <dlfcn.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#include <string>
+#include <unordered_map>
+#include <mutex>
+#include <atomic>
+#include <cstdarg>
+#include "libretro.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RetroBridge", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "RetroBridge", __VA_ARGS__)
+
+namespace {
+    void *g_core_handle = nullptr;
+    void (*p_retro_init)(void) = nullptr;
+    void (*p_retro_deinit)(void) = nullptr;
+    void (*p_retro_set_environment)(retro_environment_t) = nullptr;
+    void (*p_retro_set_video_refresh)(retro_video_refresh_t) = nullptr;
+    void (*p_retro_set_audio_sample)(retro_audio_sample_t) = nullptr;
+    void (*p_retro_set_audio_sample_batch)(retro_audio_sample_batch_t) = nullptr;
+    void (*p_retro_set_input_poll)(retro_input_poll_t) = nullptr;
+    void (*p_retro_set_input_state)(retro_input_state_t) = nullptr;
+    void (*p_retro_get_system_av_info)(struct retro_system_av_info*) = nullptr;
+    bool (*p_retro_load_game)(const struct retro_game_info*) = nullptr;
+    void (*p_retro_unload_game)(void) = nullptr;
+    void (*p_retro_run)(void) = nullptr;
+
+    std::string g_core_path, g_game_path, g_system_dir, g_save_dir;
+    std::unordered_map<std::string, std::string> g_vars;
+    std::mutex g_mutex;
+
+    retro_hw_render_callback g_hw_render = {};
+    enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
+
+    std::atomic<uint32_t> g_buttons{0};
+    std::atomic<int16_t> g_analog_x{0};
+    std::atomic<int16_t> g_analog_y{0};
+    std::atomic<bool> g_game_loaded{false};
+    std::atomic<bool> g_vars_updated{false};
+
+    int g_screen_w = 1280, g_screen_h = 720;
+    int g_aspect_mode = 0; // 0=16:9, 1=4:3, 2=Full
+    bool g_linear_filter = true;
+
+    const int FBO_MAX_W = 1920;
+    const int FBO_MAX_H = 1088;
+    GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
+    GLuint g_sw_tex = 0;
+    GLuint g_program = 0, g_vao = 0, g_vbo = 0;
+
+    AAudioStream *g_audio_stream = nullptr;
+
+    void core_log(enum retro_log_level level, const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        __android_log_vprint(level == RETRO_LOG_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "PPSSPP-Core", fmt, ap);
+        va_end(ap);
+    }
+
+    uintptr_t get_current_fb() { return (uintptr_t)g_fbo; }
+    retro_proc_address_t get_proc_addr(const char *sym) { return (retro_proc_address_t)eglGetProcAddress(sym); }
+
+    void init_audio(double sampleRate) {
+        if (g_audio_stream) { AAudioStream_close(g_audio_stream); g_audio_stream = nullptr; }
+        AAudioStreamBuilder *builder = nullptr;
+        if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return;
+        AAudioStreamBuilder_setSampleRate(builder, (int32_t)sampleRate);
+        AAudioStreamBuilder_setChannelCount(builder, 2);
+        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        if (AAudioStreamBuilder_openStream(builder, &g_audio_stream) == AAUDIO_OK) {
+            AAudioStream_requestStart(g_audio_stream);
+        }
+        AAudioStreamBuilder_delete(builder);
+    }
+
+    void setup_gl_resources() {
+        const char *vsSrc =
+            "#version 300 es\n"
+            "layout(location=0) in vec2 aPos;\n"
+            "layout(location=1) in vec2 aUv;\n"
+            "out vec2 vUv;\n"
+            "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUv = aUv; }\n";
+        const char *fsSrc =
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "in vec2 vUv;\n"
+            "out vec4 FragColor;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { FragColor = texture(uTex, vUv); }\n";
+
+        auto compile = [](GLenum type, const char *src) {
+            GLuint s = glCreateShader(type);
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            return s;
+        };
+        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+        g_program = glCreateProgram();
+        glAttachShader(g_program, vs);
+        glAttachShader(g_program, fs);
+        glLinkProgram(g_program);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+
+        glGenVertexArrays(1, &g_vao);
+        glGenBuffers(1, &g_vbo);
+
+        glGenTextures(1, &g_fbo_tex);
+        glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FBO_MAX_W, FBO_MAX_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, g_linear_filter ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g_linear_filter ? GL_LINEAR : GL_NEAREST);
+
+        glGenRenderbuffers(1, &g_fbo_rbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_fbo_rbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, FBO_MAX_W, FBO_MAX_H);
+
+        glGenFramebuffers(1, &g_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        glGenTextures(1, &g_sw_tex);
+    }
+
+    bool env_cb(unsigned cmd, void *data) {
+        switch (cmd) {
+            case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+                *(bool*)data = true; return true;
+            case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+                *(const char**)data = g_system_dir.c_str(); return true;
+            case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+                *(const char**)data = g_save_dir.c_str(); return true;
+            case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+                g_pixel_format = *(enum retro_pixel_format*)data; return true;
+            case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+                ((struct retro_log_callback*)data)->log = core_log; return true;
+            case RETRO_ENVIRONMENT_GET_LANGUAGE:
+                *(unsigned*)data = 0; return true;
+            case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+                *(bool*)data = g_vars_updated.exchange(false); return true;
+            case RETRO_ENVIRONMENT_GET_VARIABLE: {
+                auto *var = (struct retro_variable*)data;
+                if (!var || !var->key) return false;
+                auto it = g_vars.find(var->key);
+                if (it != g_vars.end()) { var->value = it->second.c_str(); return true; }
+                return false;
+            }
+            case RETRO_ENVIRONMENT_SET_HW_RENDER: {
+                auto *cb = (struct retro_hw_render_callback*)data;
+                if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) return false;
+                cb->get_current_framebuffer = get_current_fb;
+                cb->get_proc_address = get_proc_addr;
+                g_hw_render = *cb;
+                return true;
+            }
+            case RETRO_ENVIRONMENT_SHUTDOWN:
+                g_game_loaded = false; return true;
+            case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+            case RETRO_ENVIRONMENT_SET_VARIABLES:
+            case RETRO_ENVIRONMENT_SET_GEOMETRY:
+            case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void draw_textured_quad(GLuint tex, float uMax, float vMax, bool flipY) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, g_screen_w, g_screen_h);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        float targetAspect = (g_aspect_mode == 1) ? (4.0f / 3.0f)
+                           : (g_aspect_mode == 2) ? ((float)g_screen_w / (float)g_screen_h)
+                           : (16.0f / 9.0f);
+        float screenAspect = (float)g_screen_w / (float)g_screen_h;
+        float sx = 1.0f, sy = 1.0f;
+        if (screenAspect > targetAspect) sx = targetAspect / screenAspect;
+        else sy = screenAspect / targetAspect;
+
+        float v0 = flipY ? vMax : 0.0f;
+        float v1 = flipY ? 0.0f : vMax;
+        float verts[] = {
+            -sx, -sy, 0.0f, v0,
+             sx, -sy, uMax, v0,
+            -sx,  sy, 0.0f, v1,
+             sx,  sy, uMax, v1
+        };
+
+        glUseProgram(g_program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, g_linear_filter ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g_linear_filter ? GL_LINEAR : GL_NEAREST);
+
+        glBindVertexArray(g_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
+        if (!data) return;
+        if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+            float uMax = (float)width / (float)FBO_MAX_W;
+            float vMax = (float)height / (float)FBO_MAX_H;
+            draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, g_sw_tex);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2)));
+            if (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            } else {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
+            }
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true);
+        }
+    }
+
+    void audio_sample_cb(int16_t left, int16_t right) {
+        if (!g_audio_stream) return;
+        int16_t buf[2] = {left, right};
+        AAudioStream_write(g_audio_stream, buf, 1, 0);
+    }
+
+    size_t audio_batch_cb(const int16_t *data, size_t frames) {
+        if (!g_audio_stream || !data || frames == 0) return frames;
+        AAudioStream_write(g_audio_stream, data, (int32_t)frames, 1000000);
+        return frames;
+    }
+
+    void input_poll_cb() {}
+
+    int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
+        if (port != 0) return 0;
+        if (device == RETRO_DEVICE_JOYPAD) {
+            return (g_buttons.load() & (1u << id)) ? 1 : 0;
+        }
+        if (device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
+            return (id == RETRO_DEVICE_ID_ANALOG_X) ? g_analog_x.load() : g_analog_y.load();
+        }
+        return 0;
+    }
+}
+
+extern "C" {
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_configure(
+        JNIEnv *env, jobject, jstring corePath, jstring gamePath, jstring sysDir, jstring saveDir,
+        jint aspectMode, jboolean linearFilter) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const char *c = env->GetStringUTFChars(corePath, nullptr);
+    const char *g = env->GetStringUTFChars(gamePath, nullptr);
+    const char *s = env->GetStringUTFChars(sysDir, nullptr);
+    const char *sv = env->GetStringUTFChars(saveDir, nullptr);
+    g_core_path = c; g_game_path = g; g_system_dir = s; g_save_dir = sv;
+    g_aspect_mode = aspectMode;
+    g_linear_filter = linearFilter;
+    env->ReleaseStringUTFChars(corePath, c);
+    env->ReleaseStringUTFChars(gamePath, g);
+    env->ReleaseStringUTFChars(sysDir, s);
+    env->ReleaseStringUTFChars(saveDir, sv);
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_setCoreVar(
+        JNIEnv *env, jobject, jstring key, jstring value) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const char *k = env->GetStringUTFChars(key, nullptr);
+    const char *v = env->GetStringUTFChars(value, nullptr);
+    g_vars[k] = v;
+    g_vars_updated = true;
+    env->ReleaseStringUTFChars(key, k);
+    env->ReleaseStringUTFChars(value, v);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_onSurfaceCreated(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    setup_gl_resources();
+
+    g_core_handle = dlopen(g_core_path.c_str(), RTLD_LAZY);
+    if (!g_core_handle) { LOGE("dlopen gagal: %s", dlerror()); return JNI_FALSE; }
+
+    p_retro_init = (void(*)())dlsym(g_core_handle, "retro_init");
+    p_retro_deinit = (void(*)())dlsym(g_core_handle, "retro_deinit");
+    p_retro_set_environment = (void(*)(retro_environment_t))dlsym(g_core_handle, "retro_set_environment");
+    p_retro_set_video_refresh = (void(*)(retro_video_refresh_t))dlsym(g_core_handle, "retro_set_video_refresh");
+    p_retro_set_audio_sample = (void(*)(retro_audio_sample_t))dlsym(g_core_handle, "retro_set_audio_sample");
+    p_retro_set_audio_sample_batch = (void(*)(retro_audio_sample_batch_t))dlsym(g_core_handle, "retro_set_audio_sample_batch");
+    p_retro_set_input_poll = (void(*)(retro_input_poll_t))dlsym(g_core_handle, "retro_set_input_poll");
+    p_retro_set_input_state = (void(*)(retro_input_state_t))dlsym(g_core_handle, "retro_set_input_state");
+    p_retro_get_system_av_info = (void(*)(struct retro_system_av_info*))dlsym(g_core_handle, "retro_get_system_av_info");
+    p_retro_load_game = (bool(*)(const struct retro_game_info*))dlsym(g_core_handle, "retro_load_game");
+    p_retro_unload_game = (void(*)())dlsym(g_core_handle, "retro_unload_game");
+    p_retro_run = (void(*)())dlsym(g_core_handle, "retro_run");
+
+    p_retro_set_environment(env_cb);
+    p_retro_set_video_refresh(video_cb);
+    p_retro_set_audio_sample(audio_sample_cb);
+    p_retro_set_audio_sample_batch(audio_batch_cb);
+    p_retro_set_input_poll(input_poll_cb);
+    p_retro_set_input_state(input_state_cb);
+
+    p_retro_init();
+
+    struct retro_game_info info = {};
+    info.path = g_game_path.c_str();
+    if (!p_retro_load_game(&info)) {
+        LOGE("retro_load_game gagal: %s", g_game_path.c_str());
+        return JNI_FALSE;
+    }
+
+    struct retro_system_av_info av = {};
+    p_retro_get_system_av_info(&av);
+    init_audio(av.timing.sample_rate > 8000 ? av.timing.sample_rate : 44100.0);
+
+    if (g_hw_render.context_reset) {
+        g_hw_render.context_reset();
+    }
+    g_game_loaded = true;
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_onSurfaceChanged(JNIEnv*, jobject, jint w, jint h) {
+    g_screen_w = w;
+    g_screen_h = h;
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_onDrawFrame(JNIEnv*, jobject) {
+    if (!g_game_loaded || !p_retro_run) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    p_retro_run();
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_setButton(JNIEnv*, jobject, jint id, jboolean pressed) {
+    uint32_t cur = g_buttons.load();
+    while (!g_buttons.compare_exchange_weak(cur, pressed ? (cur | (1u << id)) : (cur & ~(1u << id)))) {}
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_setAnalog(JNIEnv*, jobject, jint x, jint y) {
+    g_analog_x = (int16_t)x;
+    g_analog_y = (int16_t)y;
+}
+
+JNIEXPORT void JNICALL Java_com_legobatman_psplauncher_nativebridge_LibretroNative_shutdown(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_game_loaded = false;
+    if (g_hw_render.context_destroy) g_hw_render.context_destroy();
+    if (p_retro_unload_game) p_retro_unload_game();
+    if (p_retro_deinit) p_retro_deinit();
+    if (g_audio_stream) { AAudioStream_close(g_audio_stream); g_audio_stream = nullptr; }
+    if (g_core_handle) { dlclose(g_core_handle); g_core_handle = nullptr; }
+    g_hw_render = {};
+}
+
+}
+```
+
+---
+
+### 4. Kode Kotlin & UI Launcher
+
+#### `app/src/main/java/com/legobatman/psplauncher/nativebridge/LibretroNative.kt`
+```kotlin
+package com.legobatman.psplauncher.nativebridge
+
+object LibretroNative {
+    init {
+        System.loadLibrary("retrobridge")
+    }
+
+    external fun configure(
+        corePath: String,
+        gamePath: String,
+        systemDir: String,
+        saveDir: String,
+        aspectMode: Int,
+        linearFilter: Boolean
+    )
+
+    external fun setCoreVar(key: String, value: String)
+    external fun onSurfaceCreated(): Boolean
+    external fun onSurfaceChanged(width: Int, height: Int)
+    external fun onDrawFrame()
+    external fun setButton(id: Int, pressed: Boolean)
+    external fun setAnalog(x: Int, y: Int)
+    external fun shutdown()
+}
+```
+
+#### `app/src/main/java/com/legobatman/psplauncher/data/LauncherModels.kt`
+```kotlin
+package com.legobatman.psplauncher.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.io.File
+import java.io.FileOutputStream
+
+private val Context.dataStore by preferencesDataStore("lego_batman_prefs")
+
+data class GraphicsSettings(
+    val resolution: String = "960x544", // 2x PSP optimal untuk Helio G100
+    val frameskip: String = "0",
+    val aspectMode: Int = 0, // 0=16:9, 1=4:3, 2=Full
+    val renderer: String = "Automatic",
+    val linearFilter: Boolean = true,
+    val activeDriverName: String = "System Mali-G57 (Default)",
+    val showVirtualPad: Boolean = true
+)
+
+data class ImportedGame(
+    val name: String,
+    val path: String,
+    val sizeMb: Long
+)
+
+class LauncherRepository(private val context: Context) {
+
+    private object Keys {
+        val RESOLUTION = stringPreferencesKey("resolution")
+        val FRAMESKIP = stringPreferencesKey("frameskip")
+        val ASPECT = intPreferencesKey("aspect")
+        val RENDERER = stringPreferencesKey("renderer")
+        val FILTER = booleanPreferencesKey("linear_filter")
+        val DRIVER = stringPreferencesKey("driver_name")
+        val VIRTUAL_PAD = booleanPreferencesKey("virtual_pad")
+    }
+
+    val settingsFlow: Flow<GraphicsSettings> = context.dataStore.data.map { prefs ->
+        GraphicsSettings(
+            resolution = prefs[Keys.RESOLUTION] ?: "960x544",
+            frameskip = prefs[Keys.FRAMESKIP] ?: "0",
+            aspectMode = prefs[Keys.ASPECT] ?: 0,
+            renderer = prefs[Keys.RENDERER] ?: "Automatic",
+            linearFilter = prefs[Keys.FILTER] ?: true,
+            activeDriverName = prefs[Keys.DRIVER] ?: "System Mali-G57 (Default)",
+            showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true
+        )
+    }
+
+    suspend fun saveSettings(s: GraphicsSettings) {
+        context.dataStore.edit { p ->
+            p[Keys.RESOLUTION] = s.resolution
+            p[Keys.FRAMESKIP] = s.frameskip
+            p[Keys.ASPECT] = s.aspectMode
+            p[Keys.RENDERER] = s.renderer
+            p[Keys.FILTER] = s.linearFilter
+            p[Keys.DRIVER] = s.activeDriverName
+            p[Keys.VIRTUAL_PAD] = s.showVirtualPad
+        }
+    }
+
+    fun getGamesDir(): File = File(context.getExternalFilesDir(null), "games").apply { mkdirs() }
+    fun getDriversDir(): File = File(context.filesDir, "drivers").apply { mkdirs() }
+
+    fun listImportedGames(): List<ImportedGame> {
+        return getGamesDir().listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in listOf("iso", "cso", "pbp", "chd") }
+            ?.map { ImportedGame(it.name, it.absolutePath, it.length() / (1024 * 1024)) }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    fun listImportedDrivers(): List<String> {
+        val custom = getDriversDir().listFiles()?.map { it.name } ?: emptyList()
+        return listOf("System Mali-G57 (Default)") + custom
+    }
+
+    fun getFileName(uri: Uri): String {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (c.moveToFirst() && idx >= 0) return c.getString(idx)
+        }
+        return "game_${System.currentTimeMillis()}.iso"
+    }
+
+    fun copyUriToDir(uri: Uri, destDir: File, onProgress: (Int) -> Unit = {}): File {
+        val name = getFileName(uri)
+        val outFile = File(destDir, name)
+        val total = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buf = ByteArray(64 * 1024)
+                var copied = 0L
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    copied += read
+                    if (total > 0) onProgress(((copied * 100) / total).toInt().coerceIn(0, 100))
+                }
+            }
+        }
+        return outFile
+    }
+
+    fun ensurePpssppSystemAssets() {
+        val destRoot = File(context.filesDir, "system/PPSSPP")
+        if (File(destRoot, "ppge_atlas.zim").exists()) return
+        copyAssetFolder("system/PPSSPP", destRoot)
+    }
+
+    private fun copyAssetFolder(assetPath: String, destDir: File) {
+        val list = context.assets.list(assetPath) ?: return
+        if (list.isEmpty()) {
+            destDir.parentFile?.mkdirs()
+            context.assets.open(assetPath).use { input ->
+                FileOutputStream(destDir).use { output -> input.copyTo(output) }
+            }
+        } else {
+            destDir.mkdirs()
+            for (child in list) {
+                copyAssetFolder("$assetPath/$child", File(destDir, child))
+            }
+        }
+    }
+}
+```
+
+#### `app/src/main/java/com/legobatman/psplauncher/ui/VirtualPadOverlay.kt`
+```kotlin
+package com.legobatman.psplauncher.ui
+
+import android.view.MotionEvent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.legobatman.psplauncher.nativebridge.LibretroNative
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+@Composable
+fun VirtualPadOverlay() {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        // L & R Triggers (Atas)
+        Row(
+            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            PadButton("L", id = 10, width = 76.dp, height = 40.dp)
+            PadButton("R", id = 11, width = 76.dp, height = 40.dp)
+        }
+
+        // Kiri: D-Pad + Analog Stick
+        Column(
+            modifier = Modifier.align(Alignment.BottomStart),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                PadButton("▲", id = 4, width = 48.dp, height = 44.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(36.dp)) {
+                    PadButton("◀", id = 6, width = 48.dp, height = 44.dp)
+                    PadButton("▶", id = 7, width = 48.dp, height = 44.dp)
+                }
+                PadButton("▼", id = 5, width = 48.dp, height = 44.dp)
+            }
+            VirtualAnalogStick()
+        }
+
+        // Tengah Bawah: Select & Start
+        Row(
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            PadButton("SELECT", id = 2, width = 74.dp, height = 34.dp)
+            PadButton("START", id = 3, width = 74.dp, height = 34.dp)
+        }
+
+        // Kanan: Tombol PSP (Segitiga, Kotak, Lingkaran, Silang)
+        Column(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            PadButton("△", id = 9, width = 54.dp, height = 54.dp, isCircle = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(42.dp)) {
+                PadButton("□", id = 1, width = 54.dp, height = 54.dp, isCircle = true)
+                PadButton("○", id = 8, width = 54.dp, height = 54.dp, isCircle = true)
+            }
+            PadButton("✕", id = 0, width = 54.dp, height = 54.dp, isCircle = true)
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun PadButton(
+    label: String,
+    id: Int,
+    width: androidx.compose.ui.unit.Dp,
+    height: androidx.compose.ui.unit.Dp,
+    isCircle: Boolean = false
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val shape = if (isCircle) CircleShape else RoundedCornerShape(10.dp)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(width, height)
+            .clip(shape)
+            .background(if (pressed) Color(0xAAFFD54F) else Color(0x55122240))
+            .border(1.5.dp, Color(0x99FFD54F), shape)
+            .pointerInteropFilter { event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        pressed = true
+                        LibretroNative.setButton(id, true)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                        pressed = false
+                        LibretroNative.setButton(id, false)
+                    }
+                }
+                true
+            }
+    ) {
+        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun VirtualAnalogStick() {
+    var knobX by remember { mutableFloatStateOf(0f) }
+    var knobY by remember { mutableFloatStateOf(0f) }
+    val radius = 50f
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(110.dp)
+            .clip(CircleShape)
+            .background(Color(0x44122240))
+            .border(1.5.dp, Color(0x88FFD54F), CircleShape)
+            .pointerInteropFilter { ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.x - 150f
+                        val dy = ev.y - 150f
+                        val dist = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)
+                        val clamped = dist.coerceAtMost(radius)
+                        knobX = (dx / dist) * clamped
+                        knobY = (dy / dist) * clamped
+                        val ax = ((knobX / radius) * 32767f).roundToInt().coerceIn(-32767, 32767)
+                        val ay = ((knobY / radius) * 32767f).roundToInt().coerceIn(-32767, 32767)
+                        LibretroNative.setAnalog(ax, ay)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        knobX = 0f; knobY = 0f
+                        LibretroNative.setAnalog(0, 0)
+                    }
+                }
+                true
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(knobX.roundToInt(), knobY.roundToInt()) }
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(Color(0xAAFFD54F))
+        )
+    }
+}
+```
+
+#### `app/src/main/java/com/legobatman/psplauncher/EmulationActivity.kt`
+```kotlin
+package com.legobatman.psplauncher
+
+import android.opengl.GLSurfaceView
+import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.legobatman.psplauncher.nativebridge.LibretroNative
+import com.legobatman.psplauncher.ui.VirtualPadOverlay
+import java.io.File
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class EmulationActivity : ComponentActivity() {
+
+    private var glView: GLSurfaceView? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val gamePath = intent.getStringExtra("game_path") ?: run { finish(); return }
+        val resolution = intent.getStringExtra("resolution") ?: "960x544"
+        val frameskip = intent.getStringExtra("frameskip") ?: "0"
+        val aspectMode = intent.getIntExtra("aspect_mode", 0)
+        val renderer = intent.getStringExtra("renderer") ?: "Automatic"
+        val linearFilter = intent.getBooleanExtra("linear_filter", true)
+        val initialVirtualPad = intent.getBooleanExtra("virtual_pad", true)
+
+        val coreFile = File(applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
+        val sysDir = File(filesDir, "system").apply { mkdirs() }
+        val saveDir = File(filesDir, "saves").apply { mkdirs() }
+
+        LibretroNative.configure(
+            corePath = coreFile.absolutePath,
+            gamePath = gamePath,
+            systemDir = sysDir.absolutePath,
+            saveDir = saveDir.absolutePath,
+            aspectMode = aspectMode,
+            linearFilter = linearFilter
+        )
+
+        // Konfigurasi opsi internal PPSSPP Libretro
+        LibretroNative.setCoreVar("ppsspp_rendering_mode", renderer)
+        LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
+        LibretroNative.setCoreVar("ppsspp_frameskip", frameskip)
+        LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (frameskip != "0") "enabled" else "disabled")
+        LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+        LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", "enabled")
+        LibretroNative.setCoreVar("ppsspp_vertex_cache", "enabled")
+        LibretroNative.setCoreVar("ppsspp_fast_memory", "enabled")
+
+        setContent {
+            var showPad by remember { mutableStateOf(initialVirtualPad) }
+            var showMenu by remember { mutableStateOf(false) }
+
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        GLSurfaceView(ctx).apply {
+                            setEGLContextClientVersion(3)
+                            preserveEGLContextOnPause = true
+                            setRenderer(object : GLSurfaceView.Renderer {
+                                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                                    val ok = LibretroNative.onSurfaceCreated()
+                                    if (!ok) {
+                                        runOnUiThread {
+                                            Toast.makeText(ctx, "Gagal memuat file game PSP!", Toast.LENGTH_LONG).show()
+                                            finish()
+                                        }
+                                    }
+                                }
+                                override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+                                    LibretroNative.onSurfaceChanged(w, h)
+                                }
+                                override fun onDrawFrame(gl: GL10?) {
+                                    LibretroNative.onDrawFrame()
+                                }
+                            })
+                            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                            glView = this
+                        }
+                    }
+                )
+
+                if (showPad) {
+                    VirtualPadOverlay()
+                }
+
+                IconButton(
+                    onClick = { showMenu = true },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp)
+                        .background(Color(0x880C172B), RoundedCornerShape(20.dp))
+                ) {
+                    Icon(Icons.Default.Menu, contentDescription = "Menu", tint = Color(0xFFFFD54F))
+                }
+
+                if (showMenu) {
+                    AlertDialog(
+                        onDismissRequest = { showMenu = false },
+                        title = { Text("Menu Game PSP") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = showPad, onCheckedChange = { showPad = it })
+                                    Text("Tampilkan Tombol Sentuh di Layar")
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = { showMenu = false }) { Text("Lanjut Main") }
+                        },
+                        dismissButton = {
+                            OutlinedButton(onClick = { finish() }) { Text("Keluar ke Launcher") }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // Input Hardware Gamepad Bluetooth (Xbox / PlayStation / Generic)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val retroId = mapKeyToRetroId(keyCode)
+        if (retroId >= 0) {
+            LibretroNative.setButton(retroId, true)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        val retroId = mapKeyToRetroId(keyCode)
+        if (retroId >= 0) {
+            LibretroNative.setButton(retroId, false)
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if ((event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
+            event.action == MotionEvent.ACTION_MOVE
+        ) {
+            val lx = deadzone(event.getAxisValue(MotionEvent.AXIS_X))
+            val ly = deadzone(event.getAxisValue(MotionEvent.AXIS_Y))
+            LibretroNative.setAnalog((lx * 32767f).roundToInt(), (ly * 32767f).roundToInt())
+
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            LibretroNative.setButton(6, hatX < -0.5f)
+            LibretroNative.setButton(7, hatX > 0.5f)
+            LibretroNative.setButton(4, hatY < -0.5f)
+            LibretroNative.setButton(5, hatY > 0.5f)
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    private fun deadzone(v: Float): Float = if (abs(v) < 0.12f) 0f else v.coerceIn(-1f, 1f)
+
+    private fun mapKeyToRetroId(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_BUTTON_A -> 0      // Cross (X)
+        KeyEvent.KEYCODE_BUTTON_X -> 1      // Square
+        KeyEvent.KEYCODE_BUTTON_SELECT -> 2 // Select
+        KeyEvent.KEYCODE_BUTTON_START -> 3  // Start
+        KeyEvent.KEYCODE_DPAD_UP -> 4
+        KeyEvent.KEYCODE_DPAD_DOWN -> 5
+        KeyEvent.KEYCODE_DPAD_LEFT -> 6
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 7
+        KeyEvent.KEYCODE_BUTTON_B -> 8      // Circle
+        KeyEvent.KEYCODE_BUTTON_Y -> 9      // Triangle
+        KeyEvent.KEYCODE_BUTTON_L1 -> 10    // L
+        KeyEvent.KEYCODE_BUTTON_R1 -> 11    // R
+        else -> -1
+    }
+
+    override fun onPause() {
+        super.onPause()
+        glView?.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        glView?.onResume()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        LibretroNative.shutdown()
+    }
+}
+```
+
+#### `app/src/main/java/com/legobatman/psplauncher/MainActivity.kt`
+```kotlin
+package com.legobatman.psplauncher
+
+import android.content.Intent
+import android.hardware.input.InputManager
+import android.os.Build
+import android.os.Bundle
+import android.view.InputDevice
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.legobatman.psplauncher.data.GraphicsSettings
+import com.legobatman.psplauncher.data.ImportedGame
+import com.legobatman.psplauncher.data.LauncherRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val repo = LauncherRepository(this)
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFFFFD54F),
+                    onPrimary = Color(0xFF0A1428),
+                    surface = Color(0xFF101D36),
+                    background = Color(0xFF081020)
+                )
+            ) {
+                LauncherApp(repo)
+            }
+        }
+    }
+}
+
+@Composable
+fun LauncherApp(repo: LauncherRepository) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by repo.settingsFlow.collectAsState(initial = GraphicsSettings())
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var games by remember { mutableStateOf(repo.listImportedGames()) }
+    var drivers by remember { mutableStateOf(repo.listImportedDrivers()) }
+    var importProgress by remember { mutableStateOf<Int?>(null) }
+
+    // Deteksi aset PPSSPP saat start
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { repo.ensurePpssppSystemAssets() }
+    }
+
+    // Deteksi Gamepad Bluetooth real-time
+    var connectedPads by remember { mutableStateOf(scanGamepads()) }
+    DisposableEffect(Unit) {
+        val im = ctx.getSystemService(InputManager::class.java)
+        val listener = object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(id: Int) { connectedPads = scanGamepads() }
+            override fun onInputDeviceRemoved(id: Int) { connectedPads = scanGamepads() }
+            override fun onInputDeviceChanged(id: Int) { connectedPads = scanGamepads() }
+        }
+        im.registerInputDeviceListener(listener, null)
+        onDispose { im.unregisterInputDeviceListener(listener) }
+    }
+
+    val gamePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                importProgress = 0
+                withContext(Dispatchers.IO) {
+                    repo.copyUriToDir(uri, repo.getGamesDir()) { p -> importProgress = p }
+                }
+                importProgress = null
+                games = repo.listImportedGames()
+                Toast.makeText(ctx, "File game berhasil ditambahkan!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val driverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val file = withContext(Dispatchers.IO) { repo.copyUriToDir(uri, repo.getDriversDir()) }
+                drivers = repo.listImportedDrivers()
+                repo.saveSettings(settings.copy(activeDriverName = file.name))
+                Toast.makeText(ctx, "Driver diimpor: ${file.name}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Background UI (Gambar 1 LEGO Batman)
+        Image(
+            painter = painterResource(R.drawable.bg_launcher),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xBB071124), Color(0xCC0A1830), Color(0xEE060E1D))
+                    )
+                )
+        )
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            bottomBar = {
+                NavigationBar(containerColor = Color(0xEE0A152B)) {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Default.SportsEsports, null) },
+                        label = { Text("Game") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.Default.Tune, null) },
+                        label = { Text("Grafik") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Default.Memory, null) },
+                        label = { Text("Driver") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        icon = { Icon(Icons.Default.Gamepad, null) },
+                        label = { Text("Gamepad") }
+                    )
+                }
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(16.dp)
+            ) {
+                // Header dengan Logo APK (Gambar 2 LEGO Batman)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xAA0F1F3D))
+                        .border(1.dp, Color(0x55FFD54F), RoundedCornerShape(16.dp))
+                        .padding(12.dp)
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_app_logo),
+                        contentDescription = "Logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            "LEGO Batman PSP Launcher",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFD54F)
+                        )
+                        Text(
+                            "ARM64 • ${Build.MODEL} (${Build.HARDWARE})",
+                            fontSize = 12.sp,
+                            color = Color(0xFFB8CCE8)
+                        )
+                        Text(
+                            if (connectedPads.isNotEmpty()) "Gamepad: ${connectedPads.first()}" else "Gamepad: Touch / Belum tersambung",
+                            fontSize = 11.sp,
+                            color = if (connectedPads.isNotEmpty()) Color(0xFF7CFC9A) else Color(0xFF9BB0D1)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                when (selectedTab) {
+                    0 -> GamesTab(
+                        games = games,
+                        importProgress = importProgress,
+                        onAddGame = { gamePicker.launch(arrayOf("*/*")) },
+                        onPlay = { game ->
+                            val i = Intent(ctx, EmulationActivity::class.java).apply {
+                                putExtra("game_path", game.path)
+                                putExtra("resolution", settings.resolution)
+                                putExtra("frameskip", settings.frameskip)
+                                putExtra("aspect_mode", settings.aspectMode)
+                                putExtra("renderer", settings.renderer)
+                                putExtra("linear_filter", settings.linearFilter)
+                                putExtra("virtual_pad", settings.showVirtualPad)
+                            }
+                            ctx.startActivity(i)
+                        },
+                        onDelete = { game ->
+                            java.io.File(game.path).delete()
+                            games = repo.listImportedGames()
+                        }
+                    )
+                    1 -> GraphicsTab(settings) { updated ->
+                        scope.launch { repo.saveSettings(updated) }
+                    }
+                    2 -> DriverTab(
+                        drivers = drivers,
+                        activeDriver = settings.activeDriverName,
+                        onImportDriver = { driverPicker.launch(arrayOf("*/*")) },
+                        onSelectDriver = { name ->
+                            scope.launch { repo.saveSettings(settings.copy(activeDriverName = name)) }
+                        }
+                    )
+                    3 -> GamepadTab(
+                        connectedPads = connectedPads,
+                        showVirtualPad = settings.showVirtualPad,
+                        onToggleVirtualPad = { v ->
+                            scope.launch { repo.saveSettings(settings.copy(showVirtualPad = v)) }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GamesTab(
+    games: List<ImportedGame>,
+    importProgress: Int?,
+    onAddGame: () -> Unit,
+    onPlay: (ImportedGame) -> Unit,
+    onDelete: (ImportedGame) -> Unit
+) {
+    Button(
+        onClick = onAddGame,
+        modifier = Modifier.fillMaxWidth().height(50.dp),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Icon(Icons.Default.Add, null)
+        Spacer(Modifier.width(8.dp))
+        Text("Tambah File Game PSP (.iso / .cso)", fontWeight = FontWeight.Bold)
+    }
+
+    if (importProgress != null) {
+        Spacer(Modifier.height(10.dp))
+        LinearProgressIndicator(progress = { importProgress / 100f }, modifier = Modifier.fillMaxWidth())
+        Text("Menyalin file game... $importProgress%", fontSize = 12.sp, color = Color.White)
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    if (games.isEmpty()) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0x99101E38)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(18.dp)) {
+                Text("Belum ada file game", fontWeight = FontWeight.Bold, color = Color(0xFFFFD54F))
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Tekan tombol di atas untuk memilih file LEGO Batman The Videogame (.iso atau .cso) dari penyimpanan HP Anda.",
+                    fontSize = 13.sp, color = Color(0xFFD0DEF2)
+                )
+            }
+        }
+    } else {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(games) { game ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xBB10203E)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(game.name, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("${game.sizeMb} MB • PSP ISO/CSO", fontSize = 12.sp, color = Color(0xFF9BB2D4))
+                        }
+                        IconButton(onClick = { onDelete(game) }) {
+                            Icon(Icons.Default.Delete, null, tint = Color(0xFFFF7878))
+                        }
+                        Button(onClick = { onPlay(game) }) {
+                            Icon(Icons.Default.PlayArrow, null)
+                            Text("MAIN")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GraphicsTab(s: GraphicsSettings, onSave: (GraphicsSettings) -> Unit) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            SettingCard("Resolusi Render PSP (Helio G100 Rekomendasi: 2x)") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("480x272" to "1x", "960x544" to "2x HD", "1440x816" to "3x FHD").forEach { (res, label) ->
+                        FilterChip(
+                            selected = s.resolution == res,
+                            onClick = { onSave(s.copy(resolution = res)) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            SettingCard("Rasio Layar") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0 to "16:9 PSP", 1 to "4:3", 2 to "Full").forEach { (mode, label) ->
+                        FilterChip(
+                            selected = s.aspectMode == mode,
+                            onClick = { onSave(s.copy(aspectMode = mode)) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            SettingCard("Frameskip (Jika FPS Turun)") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("0" to "Off", "1" to "1 Frame", "2" to "2 Frame").forEach { (fs, label) ->
+                        FilterChip(
+                            selected = s.frameskip == fs,
+                            onClick = { onSave(s.copy(frameskip = fs)) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            SettingCard("Filter Tekstur Halus (Bilinear)") {
+                Switch(checked = s.linearFilter, onCheckedChange = { onSave(s.copy(linearFilter = it)) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun DriverTab(
+    drivers: List<String>,
+    activeDriver: String,
+    onImportDriver: () -> Unit,
+    onSelectDriver: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xAA16294A))) {
+            Text(
+                "Info HP Advan X1 (Mali-G57): Gunakan 'System Mali-G57 (Default)' agar OpenGL ES 3.0 stabil. Menu import tetap tersedia untuk file driver .zip/.adpkg (khusus Snapdragon).",
+                fontSize = 12.sp,
+                color = Color(0xFFDCE7F7),
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+        Button(onClick = onImportDriver, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.UploadFile, null)
+            Spacer(Modifier.width(8.dp))
+            Text("Import Custom Driver (.zip / .adpkg)")
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(drivers) { name ->
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (name == activeDriver) Color(0xCC223E6E) else Color(0x99101E38)
+                    ),
+                    modifier = Modifier.fillMaxWidth().clickable { onSelectDriver(name) }
+                ) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = name == activeDriver, onClick = { onSelectDriver(name) })
+                        Spacer(Modifier.width(8.dp))
+                        Text(name, color = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GamepadTab(
+    connectedPads: List<String>,
+    showVirtualPad: Boolean,
+    onToggleVirtualPad: (Boolean) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingCard("Status Controller Bluetooth") {
+            if (connectedPads.isEmpty()) {
+                Text(
+                    "Belum ada gamepad Bluetooth terhubung.\nHubungkan gamepad di Pengaturan Bluetooth HP, lalu otomatis terbaca di sini.",
+                    fontSize = 13.sp, color = Color(0xFFB8CCE8)
+                )
+            } else {
+                connectedPads.forEach {
+                    Text("✔ Terhubung: $it", color = Color(0xFF7CFC9A), fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        SettingCard("Virtual Gamepad di Layar") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = showVirtualPad, onCheckedChange = onToggleVirtualPad)
+                Spacer(Modifier.width(10.dp))
+                Text(if (showVirtualPad) "Aktif saat main" else "Sembunyikan (Khusus Bluetooth)", color = Color.White)
+            }
+        }
+        SettingCard("Mapping Tombol Otomatis (PSP)") {
+            Text(
+                "• Analog Kiri / D-Pad → Gerak Karakter\n• A / X → Lompat (Cross)\n• B / O → Batarang / Aksi (Circle)\n• X / □ → Pukul (Square)\n• Y / △ → Ganti Karakter (Triangle)\n• L1 / R1 → L / R",
+                fontSize = 12.sp, color = Color(0xFFD0DEF2)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingCard(title: String, content: @Composable () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xAA101E38)), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Text(title, fontWeight = FontWeight.Bold, color = Color(0xFFFFD54F), fontSize = 14.sp)
+            Spacer(Modifier.height(8.dp))
+            content()
+        }
+    }
+}
+
+private fun scanGamepads(): List<String> {
+    return InputDevice.getDeviceIds().mapNotNull { id ->
+        val dev = InputDevice.getDevice(id) ?: return@mapNotNull null
+        val s = dev.sources
+        val isPad = (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        if (isPad && !dev.isVirtual) dev.name else null
+    }
+}
+```
+
+---
+
+### Cara Upload ke GitHub & Download APK-nya dari HP (Tanpa PC)
+
+1. Buka `github.com` di browser HP $\rightarrow$ buat **New Repository** (misal nama: `lego-batman-psp-launcher`, pilih **Public**).
+2. Di halaman repo baru Anda, pilih **Add file** $\rightarrow$ **Create new file**:
+   * Ketik path lengkap di kolom nama file (contoh: `.github/workflows/build.yml`), lalu tempel isinya dan klik **Commit changes**.
+   * Ulangi untuk semua file teks di atas. *(Jika memakai **Termux** di HP, Anda bisa buat semua file di satu folder lewat Acode lalu `git push` sekaligus).*
+3. Untuk 2 gambar Anda, buka folder `app/src/main/res/drawable/` di GitHub $\rightarrow$ klik **Add file** $\rightarrow$ **Upload files** $\rightarrow$ unggah **`ic_app_logo.jpg`** dan **`bg_launcher.jpg`**.
+4. Setelah selesai, buka tab **Actions** di halaman repository GitHub Anda $\rightarrow$ tunggu proses build selesai ($\pm$ 3–5 menit) sampai muncul centang hijau $\rightarrow$ klik **LegoBatman-PSP-Launcher-arm64** di bagian *Artifacts* untuk mengunduh **`.apk`**-nya ke Advan X1!
+
+Jika saat *push* atau build di tab *Actions* nanti muncul error atau ada yang bingung cara upload dari HP, kirim saja pesan error-nya ke sini agar langsung kita bereskan.

@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Lego Batman The Video Game</string>
+    <string name="app_subtitle">ARM64 PS2 Launcher</string>
+    <string name="tab_games">Game</string>
+    <string name="tab_graphics">Grafik</string>
+    <string name="tab_drivers">Driver</string>
+    <string name="tab_gamepad">Gamepad</string>
+    <string name="action_add_game">Pilih File LEGO Batman PS2 (.iso / .chd / .bin)</string>
+    <string name="action_add_bios">Tambah BIOS PS2 (.bin / .rom)</string>
+    <string name="action_play">MAIN</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_resume">Lanjut Main</string>
+    <string name="action_exit_launcher">Keluar ke Launcher</string>
+    <string name="action_save_state">Simpan State</string>
+    <string name="action_load_state">Muat State</string>
+    <string name="action_reset_game">Reset Game</string>
+    <string name="action_import_driver">Import Custom Driver (.zip / .adpkg)</string>
+    <string name="empty_games_title">LEGO Batman PS2 Belum Dimuat</string>
+    <string name="empty_games_desc">Port khusus ini hanya menerima file LEGO Batman: The Videogame PS2 (SLUS-21785 / SLES-55135 / SLPS-25908). Game lain otomatis diblokir.</string>
+    <string name="engine_missing_title">Core PS2 ARM64 Belum Terpasang di Build Ini</string>
+    <string name="engine_missing_desc">Push proyek ini ke GitHub agar GitHub Actions otomatis mengunduh core PS2 ARM64 (PCEE2 / Play!), aset sistem, dan merakit libretrobridge.so menjadi APK siap main.</string>
+    <string name="cd_app_logo">Logo Lego Batman The Video Game</string>
+    <string name="cd_game_cover">Cover game PS2</string>
+    <string name="cd_background">Latar malam kota gothic</string>
+    <string name="cd_menu">Menu emulasi</string>
+</resources>
