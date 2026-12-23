@@ -47,7 +47,64 @@ class LegoBatmanValidatorTest {
     }
 
     @Test
-    fun acceptsValidRaw2352Mode2BinPs2Disc() {
+    fun acceptsNonOriginalModdedAndRepackedLegoBatmanIsos() {
+        // Modded disc with custom ELF serial and BOOT2
+        val moddedIso = buildSyntheticPs2Iso(
+            volumeId = "LEGO_BATMAN",
+            systemCnf = "BOOT2 = cdrom0:\\MOD_999.01;1\r\n"
+        )
+        val moddedFile = tmp.newFile("custom_mod.iso")
+        moddedFile.writeBytes(moddedIso)
+        assertTrue(LegoBatmanValidator.validateFile(moddedFile, moddedFile.name) is LegoBatmanCheck.Valid)
+
+        // Non-original rebuilt ISO with generic volume ID and missing SYSTEM.CNF
+        val rebuiltIso = buildSyntheticPs2Iso(
+            volumeId = "PS2DVD",
+            systemCnf = null
+        )
+        val rebuiltFile = tmp.newFile("LEGO_Batman_Indo_Repack.iso")
+        rebuiltFile.writeBytes(rebuiltIso)
+        assertTrue(LegoBatmanValidator.validateFile(rebuiltFile, rebuiltFile.name) is LegoBatmanCheck.Valid)
+
+        // Rebuilt ISO with numeric timestamp volume label from ImgBurn/UltraISO
+        val tsIso = buildSyntheticPs2Iso(
+            volumeId = "20261223_1100",
+            systemCnf = "BOOT2 = cdrom0:\\GAME.ELF;1\r\n"
+        )
+        val tsFile = tmp.newFile("Lego_Batman_The_Videogame_Mod.iso")
+        tsFile.writeBytes(tsIso)
+        assertTrue(LegoBatmanValidator.validateFile(tsFile, tsFile.name) is LegoBatmanCheck.Valid)
+
+        // BOOT= (non-BOOT2) unofficial/repacked LEGO Batman disc
+        val boot1Iso = buildSyntheticPs2Iso(
+            volumeId = "LEGO_BATMAN",
+            systemCnf = "BOOT = cdrom:\\SLUS_217.85;1\r\n"
+        )
+        val boot1File = tmp.newFile("lego_batman_repack.iso")
+        boot1File.writeBytes(boot1Iso)
+        assertTrue(LegoBatmanValidator.validateFile(boot1File, boot1File.name) is LegoBatmanCheck.Valid)
+    }
+
+    @Test
+    fun acceptsUdfOrNonStandardContainerLegoBatmanFiles() {
+        // Non-ISO-9660 / UDF-only file named LEGO Batman
+        val udfLike = tmp.newFile("LEGO_Batman_UDF.iso")
+        udfLike.writeBytes(ByteArray(4096) { 0x42 })
+        assertTrue(LegoBatmanValidator.validateFile(udfLike, udfLike.name) is LegoBatmanCheck.Valid)
+
+        // CSO / ZSO magic even inside .iso extension
+        val csoAsIso = tmp.newFile("LEGO_Batman_Compressed.iso")
+        csoAsIso.writeBytes("CISO".toByteArray(Charsets.ISO_8859_1) + ByteArray(128))
+        assertTrue(LegoBatmanValidator.validateFile(csoAsIso, csoAsIso.name) is LegoBatmanCheck.Valid)
+
+        // .zso format
+        val zso = tmp.newFile("LEGO_Batman_2_Mod.zso")
+        zso.writeBytes("ZISO".toByteArray(Charsets.ISO_8859_1) + ByteArray(128))
+        assertTrue(LegoBatmanValidator.validateFile(zso, zso.name) is LegoBatmanCheck.Valid)
+    }
+
+    @Test
+    fun acceptsValidRaw2352Mode2BinAndIsoPs2Disc() {
         val iso = buildSyntheticPs2Iso(
             volumeId = "LEGO_BATMAN",
             systemCnf = "BOOT2 = cdrom0:\\SLUS_217.85;1\r\nVER = 1.00\r\n"
@@ -55,9 +112,11 @@ class LegoBatmanValidatorTest {
         val bin = wrapAsRawMode2Bin(iso)
         val f = tmp.newFile("lego_batman_ps2.bin")
         f.writeBytes(bin)
+        assertTrue("Expected Valid BIN", LegoBatmanValidator.validateFile(f, f.name) is LegoBatmanCheck.Valid)
 
-        val res = LegoBatmanValidator.validateFile(f, f.name)
-        assertTrue("Expected Valid BIN but got $res", res is LegoBatmanCheck.Valid)
+        val rawAsIso = tmp.newFile("raw_dump.iso")
+        rawAsIso.writeBytes(bin)
+        assertTrue("Expected Valid raw 2352 ISO", LegoBatmanValidator.validateFile(rawAsIso, rawAsIso.name) is LegoBatmanCheck.Valid)
     }
 
     @Test
@@ -84,19 +143,6 @@ class LegoBatmanValidatorTest {
     }
 
     @Test
-    fun blocksPs1Boot1Disc() {
-        val iso = buildSyntheticPs2Iso(
-            volumeId = "LEGO_BATMAN",
-            systemCnf = "BOOT = cdrom:\\SLUS_217.85;1\r\n"
-        )
-        val f = tmp.newFile("ps1_fake.iso")
-        f.writeBytes(iso)
-
-        val res = LegoBatmanValidator.validateFile(f, f.name)
-        assertTrue("Expected PS1 BOOT disc Rejected but got $res", res is LegoBatmanCheck.Rejected)
-    }
-
-    @Test
     fun validatesChdHeaderAndBlocksInvalidOrPspNames() {
         val goodChd = tmp.newFile("LEGO_Batman_SLUS_21785.chd")
         goodChd.writeBytes("MComprHD".toByteArray(Charsets.ISO_8859_1) + ByteArray(64))
@@ -116,8 +162,8 @@ class LegoBatmanValidatorTest {
     }
 
     @Test
-    fun blocksRandomNonPs2File() {
-        val junk = tmp.newFile("LEGO_Batman.iso")
+    fun blocksRandomNonLegoBatmanFile() {
+        val junk = tmp.newFile("Random_Game.iso")
         junk.writeBytes(ByteArray(4096) { 0x42 })
         assertTrue(LegoBatmanValidator.validateFile(junk, junk.name) is LegoBatmanCheck.Rejected)
     }
@@ -143,7 +189,7 @@ class LegoBatmanValidatorTest {
         assertTrue(Ps2BiosValidator.validateFile(badExt, badExt.name) is Ps2BiosCheck.Rejected)
     }
 
-    private fun buildSyntheticPs2Iso(volumeId: String, systemCnf: String): ByteArray {
+    private fun buildSyntheticPs2Iso(volumeId: String, systemCnf: String?): ByteArray {
         val sectorSize = 2048
         val totalSectors = 20
         val disc = ByteArray(totalSectors * sectorSize)
@@ -156,9 +202,11 @@ class LegoBatmanValidatorTest {
         putLe32(disc, pvd + 158, 17)
         putLe32(disc, pvd + 166, sectorSize)
 
-        val cnfBytes = systemCnf.toByteArray(Charsets.ISO_8859_1)
-        writeDirRecord(disc, 17 * sectorSize, "SYSTEM.CNF;1", 18, cnfBytes.size, false)
-        cnfBytes.copyInto(disc, 18 * sectorSize)
+        if (systemCnf != null) {
+            val cnfBytes = systemCnf.toByteArray(Charsets.ISO_8859_1)
+            writeDirRecord(disc, 17 * sectorSize, "SYSTEM.CNF;1", 18, cnfBytes.size, false)
+            cnfBytes.copyInto(disc, 18 * sectorSize)
+        }
         return disc
     }
 

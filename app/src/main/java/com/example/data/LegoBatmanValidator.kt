@@ -14,8 +14,25 @@ sealed interface LegoBatmanCheck {
 
 object LegoBatmanValidator {
 
-    // Official PlayStation 2 serial IDs for LEGO Batman: The Videogame
-    private val ALLOWED_PS2_IDS = listOf("SLUS21785", "SLES55135", "SLPS25908")
+    // Known official & alternate PlayStation 2 serial IDs for LEGO Batman
+    private val KNOWN_LEGO_BATMAN_PS2_IDS = listOf(
+        "SLUS21785", // USA
+        "SLES55135", // Europe / PAL
+        "SLES55136", // Europe alt
+        "SLES55137", // Europe alt
+        "SLUS21786", // USA alt
+        "SLPS25908", // Japan
+        "SCUS97449"  // Variant reference if repacked
+    )
+
+    private val GENERIC_VOLUME_TOKENS = listOf(
+        "lego", "batman", "gotham", "ttgames", "warner", "wb",
+        "ps2", "dvd", "cdrom", "cd", "disc", "disk", "game", "iso", "rom",
+        "new", "my", "mod", "repack", "patch", "rip", "unofficial", "custom",
+        "indo", "bahasa", "usa", "eur", "pal", "ntsc", "jp", "jap", "asia",
+        "boot", "data", "vol", "test", "backup", "play", "copy", "nonori", "fix"
+    )
+
     private const val ISO_SECTOR_SIZE = 2048
     private const val RAW_SECTOR_SIZE = 2352
     private const val RAW_MODE2_DATA_OFFSET = 24
@@ -34,45 +51,64 @@ object LegoBatmanValidator {
                 validateChannel(raf.channel, file.length(), originalName)
             }
         } catch (_: Exception) {
-            LegoBatmanCheck.Rejected("Tidak dapat membaca header file game PS2.")
+            // Fallback to filename check if random-access fails on unusual SAF/storage nodes
+            validateByNameFallback(originalName, "File game")
         }
     }
 
     /**
-     * Fast pre-flight check directly on a seekable FileChannel (e.g. from SAF ContentResolver)
-     * so wrong games are blocked in milliseconds before copying gigabytes of data.
+     * Fast pre-flight check directly on a seekable FileChannel (e.g. from SAF ContentResolver).
+     * Accepts official PS2 dumps AND non-original, modded, repacked, custom-ELF, raw-BIN,
+     * UDF-only, and compressed LEGO Batman images.
      */
     fun validateChannel(ch: FileChannel, fileLength: Long, originalName: String): LegoBatmanCheck {
         val ext = originalName.substringAfterLast('.', "").lowercase()
         return when (ext) {
-            "iso" -> validateIsoReader(RandomAccessIsoReader(ch, fileLength))
-            "bin", "img" -> validateBinOrIso(ch, fileLength)
+            "iso", "bin", "img" -> validateDiscOrContainer(ch, fileLength, originalName, ext)
             "chd" -> validateChd(ch, fileLength, originalName)
-            "gz", "cso" -> validateByNameFallback(originalName, "Format .$ext")
+            "gz", "cso", "zso" -> validateByNameFallback(originalName, "Format .$ext")
             else -> LegoBatmanCheck.Rejected(
-                "Diblokir: Format .$ext tidak didukung untuk PS2. Pilih LEGO Batman PS2 (.iso / .chd / .bin)."
+                "Format .$ext tidak didukung. Pilih file LEGO Batman (.iso / .chd / .bin / .cso / .zso / .gz)."
             )
         }
     }
 
-    private fun validateBinOrIso(ch: FileChannel, fileLength: Long): LegoBatmanCheck {
-        // Detect standard 2048-byte ISO layout vs raw 2352-byte CD/DVD Mode 1/2 BIN layout
-        val isoReader = RandomAccessIsoReader(ch, fileLength)
-        val isoPvd = isoReader.readSector(16L)
-        if (isoPvd != null && isValidPvd(isoPvd)) {
-            return validateIsoReader(isoReader)
+    private fun validateDiscOrContainer(
+        ch: FileChannel,
+        fileLength: Long,
+        originalName: String,
+        ext: String
+    ): LegoBatmanCheck {
+        // Detect compressed/container images even if renamed to .iso / .bin / .img
+        val magic = readBytesAt(ch, 0L, 16)
+        if (magic != null && magic.size >= 4) {
+            val head8 = if (magic.size >= 8) ascii(magic, 0, 8) else ""
+            val head4 = ascii(magic, 0, 4)
+            val isGzip = (magic[0].toInt() and 0xFF) == 0x1F && (magic[1].toInt() and 0xFF) == 0x8B
+            if (head8 == "MComprHD") return validateByNameFallback(originalName, "Format CHD (.$ext)")
+            if (head4 == "CISO") return validateByNameFallback(originalName, "Format CSO (.$ext)")
+            if (head4 == "ZISO") return validateByNameFallback(originalName, "Format ZSO (.$ext)")
+            if (isGzip) return validateByNameFallback(originalName, "Format GZIP (.$ext)")
         }
-        val mode2Reader = RawBinSectorReader(ch, fileLength, RAW_MODE2_DATA_OFFSET)
-        val m2Pvd = mode2Reader.readSector(16L)
-        if (m2Pvd != null && isValidPvd(m2Pvd)) {
-            return validateIsoReader(mode2Reader)
+
+        // Try standard 2048-byte ISO layout and raw 2352-byte Mode 2 / Mode 1 layouts
+        val readers = listOf(
+            RandomAccessIsoReader(ch, fileLength),
+            RawBinSectorReader(ch, fileLength, RAW_MODE2_DATA_OFFSET),
+            RawBinSectorReader(ch, fileLength, RAW_MODE1_DATA_OFFSET)
+        )
+        for (reader in readers) {
+            for (pvdSector in listOf(16L, 17L)) {
+                val pvd = reader.readSector(pvdSector)
+                if (pvd != null && isValidPvd(pvd)) {
+                    return validateIsoReader(reader, pvd, originalName)
+                }
+            }
         }
-        val mode1Reader = RawBinSectorReader(ch, fileLength, RAW_MODE1_DATA_OFFSET)
-        val m1Pvd = mode1Reader.readSector(16L)
-        if (m1Pvd != null && isValidPvd(m1Pvd)) {
-            return validateIsoReader(mode1Reader)
-        }
-        return LegoBatmanCheck.Rejected("File .bin/.iso ini bukan image disc PS2 (ISO-9660) yang sah.")
+
+        // Non-standard / UDF-only / rebuilt / trimmed ISO without classic ISO-9660 PVD at sector 16/17:
+        // Accept automatically if filename clearly identifies LEGO Batman.
+        return validateByNameFallback(originalName, "Image .$ext")
     }
 
     private fun isValidPvd(pvd: ByteArray): Boolean {
@@ -82,33 +118,30 @@ object LegoBatmanValidator {
         return type == 1 && magic == "CD001"
     }
 
-    private fun validateIsoReader(reader: SectorReader): LegoBatmanCheck {
-        val pvd = reader.readSector(16L)
-            ?: return LegoBatmanCheck.Rejected("Struktur disc ISO PS2 tidak valid.")
-        if (!isValidPvd(pvd)) {
-            return LegoBatmanCheck.Rejected("File ini bukan image disc PS2 (ISO-9660) yang sah.")
-        }
-
+    private fun validateIsoReader(
+        reader: SectorReader,
+        pvd: ByteArray,
+        originalName: String
+    ): LegoBatmanCheck {
         val volumeId = ascii(pvd, 40, 32).trim()
         val systemId = ascii(pvd, 8, 32).trim()
 
-        // Root directory record lives at offset 156 of Primary Volume Descriptor
         val rootLba = readLeUInt32(pvd, 158)
         val rootLen = readLeUInt32(pvd, 166).coerceAtMost(512L * 1024L).toInt()
-        if (rootLba <= 0L || rootLen <= 0) {
-            return LegoBatmanCheck.Rejected("Direktori root disc PS2 tidak ditemukan.")
+        val rootEntries = if (rootLba > 0L && rootLen > 0) {
+            readDirectory(reader, rootLba, rootLen)
+        } else {
+            emptyList()
         }
 
-        val rootEntries = readDirectory(reader, rootLba, rootLen)
-
-        // Explicitly reject PSP UMD images so only PS2 builds are allowed
+        // Explicitly notify if this is a PSP UMD image (cannot boot inside a PS2 core)
         val isPspDisc = rootEntries.any {
             it.name.equals("UMD_DATA.BIN", ignoreCase = true) ||
                 (it.isDir && it.name.equals("PSP_GAME", ignoreCase = true))
         }
         if (isPspDisc) {
             return LegoBatmanCheck.Rejected(
-                reason = "Diblokir: File ini adalah game PSP, bukan PS2. Port ini khusus LEGO Batman PS2 (SLUS-21785 / SLES-55135 / SLPS-25908).",
+                reason = "Diblokir: File ini adalah disc PSP, bukan PS2. Emulator PS2 hanya dapat menjalankan file LEGO Batman PS2.",
                 detectedTitle = "PSP Game ($volumeId)"
             )
         }
@@ -116,13 +149,12 @@ object LegoBatmanValidator {
         var detectedId: String? = null
         var hasPs2BootKey = false
 
-        // 1. Parse PS2 SYSTEM.CNF (contains definitive BOOT2 = cdrom0:\SLUS_217.85;1)
+        // 1. Parse SYSTEM.CNF if present (handles BOOT2 and modified/custom BOOT entries)
         val sysCnfEntry = rootEntries.firstOrNull { !it.isDir && it.name.equals("SYSTEM.CNF", ignoreCase = true) }
-        if (sysCnfEntry != null && sysCnfEntry.size in 4..8192) {
+        if (sysCnfEntry != null && sysCnfEntry.size in 4..16384) {
             val cnfBytes = readFileSlice(reader, sysCnfEntry.lba, sysCnfEntry.size)
             if (cnfBytes != null) {
-                val cnfText = ascii(cnfBytes, 0, cnfBytes.size)
-                val parsed = parseSystemCnf(cnfText)
+                val parsed = parseSystemCnf(ascii(cnfBytes, 0, cnfBytes.size))
                 if (parsed != null) {
                     detectedId = parsed.serial
                     hasPs2BootKey = parsed.isBoot2
@@ -130,35 +162,35 @@ object LegoBatmanValidator {
             }
         }
 
-        // 2. Fallback: look for executable directly in root matching PS2 serial pattern (e.g. SLUS_217.85)
+        // 2. Fallback: look for PS2 serial executable or any .ELF in root
         if (detectedId.isNullOrBlank()) {
             val exeEntry = rootEntries.firstOrNull { entry ->
-                !entry.isDir && Regex("^(SLUS|SLES|SLPS|SLPM|SCUS|SCES|SCPS|SLKA|SLAJ)[_-]\\d{3}\\.?\\d{2}$", RegexOption.IGNORE_CASE)
-                    .matches(entry.name)
+                !entry.isDir && (
+                    Regex("^(SLUS|SLES|SLPS|SLPM|SCUS|SCES|SCPS|SLKA|SLAJ)[_-]\\d{3}\\.?\\d{2}$", RegexOption.IGNORE_CASE)
+                        .matches(entry.name) ||
+                        entry.name.endsWith(".ELF", ignoreCase = true)
+                    )
             }
             if (exeEntry != null) {
                 detectedId = exeEntry.name
                 hasPs2BootKey = systemId.contains("PLAYSTATION", ignoreCase = true) ||
-                    volumeId.contains("LEGO", ignoreCase = true) ||
-                    ALLOWED_PS2_IDS.any { normalizeId(exeEntry.name).startsWith(it) }
+                    isLegoBatmanText(volumeId) ||
+                    isLegoBatmanText(originalName) ||
+                    isKnownLegoBatmanId(exeEntry.name)
             }
         }
 
-        // Block PS1 discs that have BOOT = instead of BOOT2 =
-        if (!hasPs2BootKey && detectedId != null && sysCnfEntry != null) {
-            return LegoBatmanCheck.Rejected(
-                reason = "Diblokir: File ini bukan disc PS2 (kemungkinan PS1) [$detectedId]. Port ini khusus LEGO Batman PS2 (SLUS-21785 / SLES-55135 / SLPS-25908).",
-                detectedId = detectedId,
-                detectedTitle = volumeId.ifBlank { null }
-            )
-        }
-
-        return evaluateMetadata(detectedId, volumeId, hasPs2BootKey)
+        return evaluateMetadata(
+            rawId = detectedId,
+            rawVolumeId = volumeId,
+            originalName = originalName,
+            hasPs2BootKey = hasPs2BootKey
+        )
     }
 
     private fun validateChd(ch: FileChannel, fileLength: Long, originalName: String): LegoBatmanCheck {
         if (fileLength < 16L) return LegoBatmanCheck.Rejected("Header file .chd tidak valid.")
-        val header = readBytesAt(ch, 0L, 16) ?: return LegoBatmanCheck.Unknown
+        val header = readBytesAt(ch, 0L, 16) ?: return validateByNameFallback(originalName, "Format .chd")
         if (ascii(header, 0, 8) != "MComprHD") {
             return LegoBatmanCheck.Rejected("File .chd rusak atau bukan format CHD MAME/Libretro yang sah.")
         }
@@ -166,63 +198,105 @@ object LegoBatmanValidator {
     }
 
     private fun validateByNameFallback(originalName: String, sourceLabel: String): LegoBatmanCheck {
-        val norm = originalName.lowercase().replace(Regex("[^a-z0-9]"), "")
-        val isSequel = norm.contains("batman2") || norm.contains("batman3") ||
-            norm.contains("dcsuperheroes") || norm.contains("beyondgotham")
-        val isPsp = norm.contains("ulus10380") || norm.contains("ules01151") || norm.contains("psp")
+        val norm = normalizeText(originalName)
+        val isPsp = norm.contains("ulus10380") || norm.contains("ules01151") || norm.contains("uljs00159")
         if (isPsp) {
             return LegoBatmanCheck.Rejected(
-                reason = "Diblokir: $sourceLabel terdeteksi sebagai versi PSP. Port ini khusus LEGO Batman PS2 (SLUS-21785 / SLES-55135 / SLPS-25908)."
+                reason = "Diblokir: $sourceLabel terdeteksi sebagai versi PSP, bukan PS2."
             )
         }
-        val idMatched = ALLOWED_PS2_IDS.any { norm.contains(it.lowercase()) }
-        val nameMatched = norm.contains("lego") && norm.contains("batman") && !isSequel
-        return if (idMatched || nameMatched) {
-            val matchedId = ALLOWED_PS2_IDS.firstOrNull { norm.contains(it.lowercase()) }
-                ?.let { formatSerial(it) } ?: "SLUS-21785"
-            LegoBatmanCheck.Valid(discId = matchedId, title = "LEGO Batman: The Videogame (PS2)")
-        } else {
-            LegoBatmanCheck.Rejected(
-                reason = "Diblokir: $sourceLabel bukan LEGO Batman: The Videogame PS2 (SLUS-21785 / SLES-55135 / SLPS-25908)."
-            )
+        val matchedKnownId = KNOWN_LEGO_BATMAN_PS2_IDS.firstOrNull { norm.contains(it.lowercase()) }
+        if (matchedKnownId != null || isLegoBatmanText(originalName)) {
+            val discId = matchedKnownId?.let { formatSerial(it) } ?: "PS2-CUSTOM"
+            val title = if (matchedKnownId != null) {
+                "LEGO Batman: The Videogame"
+            } else {
+                "LEGO Batman (Custom / Non-Ori)"
+            }
+            return LegoBatmanCheck.Valid(discId = discId, title = title)
         }
+        return LegoBatmanCheck.Rejected(
+            reason = "Diblokir: $sourceLabel tidak terdeteksi sebagai game LEGO Batman."
+        )
     }
 
-    private fun evaluateMetadata(rawId: String?, rawVolumeId: String?, hasPs2BootKey: Boolean): LegoBatmanCheck {
+    private fun evaluateMetadata(
+        rawId: String?,
+        rawVolumeId: String?,
+        originalName: String,
+        hasPs2BootKey: Boolean
+    ): LegoBatmanCheck {
         val cleanId = normalizeId(rawId)
-        val idMatched = cleanId.isNotEmpty() && ALLOWED_PS2_IDS.any { cleanId.startsWith(it) }
-
+        val idMatched = isKnownLegoBatmanId(cleanId)
         val cleanVol = rawVolumeId?.trim().orEmpty()
-        val lowerVol = cleanVol.lowercase()
-        val isSequel = lowerVol.contains("batman 2") || lowerVol.contains("batman2") ||
-            lowerVol.contains("batman 3") || lowerVol.contains("batman3") ||
-            lowerVol.contains("dc super heroes") || lowerVol.contains("beyond gotham")
+        val volMatchesBatman = isLegoBatmanText(cleanVol)
+        val nameMatchesBatman = isLegoBatmanText(originalName)
 
-        if (idMatched && (hasPs2BootKey || rawId != null)) {
-            val displayId = formatSerial(cleanId)
-            return LegoBatmanCheck.Valid(discId = displayId, title = "LEGO Batman: The Videogame")
+        // 1. Known official/alternate LEGO Batman PS2 serial (works with any filename)
+        if (idMatched) {
+            return LegoBatmanCheck.Valid(
+                discId = formatSerial(cleanId),
+                title = "LEGO Batman: The Videogame"
+            )
         }
 
-        // Strict lock: if disc has a serial ID and it's NOT one of the 3 official LEGO Batman PS2 IDs, reject it!
-        if (cleanId.isNotEmpty() && !idMatched) {
-            val detected = if (cleanVol.isNotBlank()) "$cleanVol [$rawId]" else "[$rawId]"
+        // 2. Disc internal volume label clearly identifies LEGO Batman (accepts non-ori, modded, custom ELF, BOOT=)
+        if (volMatchesBatman) {
+            val displayId = if (cleanId.isNotEmpty()) formatSerial(cleanId) else "PS2-CUSTOM"
+            val title = if (hasPs2BootKey) "LEGO Batman (Mod/Custom PS2)" else "LEGO Batman (Non-Ori/Custom)"
+            return LegoBatmanCheck.Valid(discId = displayId, title = title)
+        }
+
+        // 3. Filename identifies LEGO Batman (accepts rebuilt/modded/repacked ISOs with blank, numeric, or generic volume ID)
+        if (nameMatchesBatman) {
+            if (isGenericOrEmptyVolumeId(cleanVol)) {
+                val displayId = if (cleanId.isNotEmpty()) formatSerial(cleanId) else "PS2-CUSTOM"
+                return LegoBatmanCheck.Valid(discId = displayId, title = "LEGO Batman (Non-Ori/Custom)")
+            }
+            val detected = if (cleanVol.isNotBlank() && rawId != null) "$cleanVol [$rawId]"
+            else cleanVol.ifBlank { rawId ?: "Unknown" }
             return LegoBatmanCheck.Rejected(
-                reason = "Diblokir: '$detected' bukan LEGO Batman PS2. Port ini khusus LEGO Batman: The Videogame PS2 (SLUS-21785 / SLES-55135 / SLPS-25908).",
+                reason = "Diblokir: Isi disc '$detected' terdeteksi sebagai game lain, bukan LEGO Batman.",
                 detectedId = rawId,
                 detectedTitle = cleanVol.ifBlank { null }
             )
         }
 
-        if (hasPs2BootKey && lowerVol.contains("lego") && lowerVol.contains("batman") && !isSequel) {
-            return LegoBatmanCheck.Valid(discId = "PS2-LEGO-BATMAN", title = "LEGO Batman: The Videogame")
-        }
-
-        val detail = if (cleanVol.isNotBlank()) {
-            "Diblokir: '$cleanVol' bukan LEGO Batman PS2. Port ini khusus SLUS-21785 / SLES-55135 / SLPS-25908."
+        // 4. Neither ID, volume label, nor filename matches LEGO Batman
+        val detail = if (cleanVol.isNotBlank() && rawId != null) {
+            "Diblokir: '$cleanVol [$rawId]' bukan game LEGO Batman."
+        } else if (cleanVol.isNotBlank()) {
+            "Diblokir: '$cleanVol' bukan game LEGO Batman."
         } else {
-            "Diblokir: Identitas disc PS2 (SYSTEM.CNF) tidak cocok. Port ini khusus LEGO Batman PS2 (SLUS-21785 / SLES-55135 / SLPS-25908)."
+            "Diblokir: File disc ini tidak terdeteksi sebagai game LEGO Batman."
         }
-        return LegoBatmanCheck.Rejected(reason = detail, detectedId = rawId, detectedTitle = cleanVol.ifBlank { null })
+        return LegoBatmanCheck.Rejected(
+            reason = detail,
+            detectedId = rawId,
+            detectedTitle = cleanVol.ifBlank { null }
+        )
+    }
+
+    private fun isKnownLegoBatmanId(rawOrCleanId: String?): Boolean {
+        val clean = normalizeId(rawOrCleanId)
+        return clean.isNotEmpty() && KNOWN_LEGO_BATMAN_PS2_IDS.any { clean.startsWith(it) }
+    }
+
+    private fun isLegoBatmanText(text: String?): Boolean {
+        if (text.isNullOrBlank()) return false
+        val norm = normalizeText(text)
+        return (norm.contains("lego") && norm.contains("batman")) ||
+            norm.contains("legobat") ||
+            norm.contains("lbatman")
+    }
+
+    private fun isGenericOrEmptyVolumeId(volumeId: String): Boolean {
+        val trimmed = volumeId.trim()
+        if (trimmed.isEmpty()) return true
+        val lower = trimmed.lowercase()
+        // Rebuilt ISOs from ImgBurn/UltraISO/mkisofs often have date/number-only labels like "20261223_1100"
+        if (!lower.any { it in 'a'..'z' }) return true
+        return GENERIC_VOLUME_TOKENS.any { lower.contains(it) }
     }
 
     private data class SystemCnfInfo(val serial: String?, val isBoot2: Boolean)
@@ -249,11 +323,14 @@ object LegoBatmanValidator {
         }
     }
 
+    private fun normalizeText(raw: String): String =
+        raw.lowercase().replace(Regex("[^a-z0-9]"), "")
+
     private fun normalizeId(raw: String?): String =
         raw?.uppercase()?.replace(Regex("[^A-Z0-9]"), "").orEmpty()
 
     private fun formatSerial(cleanId: String): String {
-        return if (cleanId.length >= 9) {
+        return if (cleanId.length >= 9 && cleanId.take(4).all { it.isLetter() } && cleanId.substring(4, 9).all { it.isDigit() }) {
             "${cleanId.substring(0, 4)}-${cleanId.substring(4, 9)}"
         } else cleanId
     }

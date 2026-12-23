@@ -124,7 +124,7 @@ sealed interface ImportResult {
 class LauncherRepository(private val context: Context) {
 
     companion object {
-        val SUPPORTED_GAME_EXTS = setOf("iso", "chd", "bin", "img", "gz", "cso")
+        val SUPPORTED_GAME_EXTS = setOf("iso", "chd", "bin", "img", "gz", "cso", "zso")
         private val CORE_PRIORITY_WITH_BIOS = listOf(
             "libpcee2_libretro.so",
             "liblrps2_libretro.so",
