@@ -31,6 +31,7 @@ extern "C" {
 #define RETRO_DEVICE_ID_JOYPAD_R2      13
 #define RETRO_DEVICE_ID_JOYPAD_L3      14
 #define RETRO_DEVICE_ID_JOYPAD_R3      15
+#define RETRO_DEVICE_ID_JOYPAD_MASK    256
 
 #define RETRO_DEVICE_INDEX_ANALOG_LEFT   0
 #define RETRO_DEVICE_INDEX_ANALOG_RIGHT  1
@@ -55,11 +56,15 @@ extern "C" {
 #define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY 31
 #define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO 32
 #define RETRO_ENVIRONMENT_SET_GEOMETRY 37
+#define RETRO_ENVIRONMENT_GET_USERNAME 38
 #define RETRO_ENVIRONMENT_GET_LANGUAGE 39
+#define RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE 47
+#define RETRO_ENVIRONMENT_GET_INPUT_BITMASKS 51
 #define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION 52
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS 53
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL 54
 #define RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER 56
+#define RETRO_ENVIRONMENT_GET_FASTFORWARDING 66
 
 #define RETRO_LANGUAGE_ENGLISH 0
 
@@ -119,6 +124,26 @@ struct retro_hw_render_callback {
 struct retro_variable {
     const char *key;
     const char *value;
+};
+
+#define RETRO_NUM_CORE_OPTION_VALUES_MAX 128
+
+struct retro_core_option_value {
+    const char *value;
+    const char *label;
+};
+
+struct retro_core_option_definition {
+    const char *key;
+    const char *desc;
+    const char *info;
+    struct retro_core_option_value values[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+    const char *default_value;
+};
+
+struct retro_core_options_intl {
+    struct retro_core_option_definition *us;
+    struct retro_core_option_definition *local;
 };
 
 struct retro_game_info {

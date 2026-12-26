@@ -55,7 +55,7 @@ object LibretroNative {
     external fun getLastError(): String
     external fun onSurfaceCreated(): Boolean
     external fun onSurfaceChanged(width: Int, height: Int)
-    external fun onDrawFrame()
+    external fun onDrawFrame(): Boolean
     external fun setPaused(paused: Boolean)
     external fun resetGame()
     external fun saveState(statePath: String): Boolean

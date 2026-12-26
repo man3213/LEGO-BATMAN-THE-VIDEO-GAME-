@@ -148,10 +148,8 @@ class EmulationActivity : ComponentActivity() {
         val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "640x448"
         val frameskip = intent.getStringExtra(EXTRA_FRAMESKIP) ?: "auto"
         val aspectMode = intent.getIntExtra(EXTRA_ASPECT_MODE, 0)
-        val renderingMode = intent.getStringExtra(EXTRA_RENDERING_MODE) ?: "Buffered rendering"
         val linearFilter = intent.getBooleanExtra(EXTRA_LINEAR_FILTER, true)
         val hwTransform = intent.getBooleanExtra(EXTRA_HW_TRANSFORM, true)
-        val fastMemory = intent.getBooleanExtra(EXTRA_FAST_MEMORY, true)
         val disableSlowEffects = intent.getBooleanExtra(EXTRA_DISABLE_SLOW_EFFECTS, true)
         val activeBios = intent.getStringExtra(EXTRA_ACTIVE_BIOS) ?: ""
         val initialShowFps = intent.getBooleanExtra(EXTRA_SHOW_FPS, true)
@@ -187,8 +185,9 @@ class EmulationActivity : ComponentActivity() {
             try {
                 engineRunning = true
                 val (resW, resH) = parseResolution(resolution)
-                val fboW = resW.coerceAtMost(deviceProfile.recommendedFboWidth)
-                val fboH = resH.coerceAtMost(deviceProfile.recommendedFboHeight)
+                // Always reserve at least 640x512 so PAL/interlaced PS2 frames never clip
+                val fboW = resW.coerceAtLeast(640).coerceAtMost(deviceProfile.recommendedFboWidth.coerceAtLeast(640))
+                val fboH = resH.coerceAtLeast(512).coerceAtMost(deviceProfile.recommendedFboHeight.coerceAtLeast(512))
                 LibretroNative.setMaxFboSize(fboW, fboH)
                 LibretroNative.configure(
                     corePath = coreFile.absolutePath,
@@ -199,40 +198,40 @@ class EmulationActivity : ComponentActivity() {
                     linearFilter = linearFilter
                 )
 
-                val resMultiplier = when {
+                val pcsx2ResMult = when {
                     resW >= 1920 -> "3x"
                     resW >= 1280 -> "2x"
                     else -> "1x"
                 }
+                // Play! core only exposes 1x | 2x | 4x | 8x (3x does not exist in Play!)
+                val playResMult = if (resW >= 1280) "2x" else "1x"
 
                 // Configure Play! (HLE ARM64) core options
-                LibretroNative.setCoreVar("play_res_multi", resMultiplier)
+                LibretroNative.setCoreVar("play_res_multi", playResMult)
                 LibretroNative.setCoreVar("play_bilinear_filtering", if (linearFilter) "enabled" else "disabled")
-                LibretroNative.setCoreVar(
-                    "play_presentation_mode",
-                    when (aspectMode) {
-                        2 -> "Fill Screen"
-                        else -> "Fit Screen"
-                    }
-                )
+                // Always Fit Screen so our native bridge controls aspect cleanly without double-cropping
+                LibretroNative.setCoreVar("play_presentation_mode", "Fit Screen")
 
-                // Configure PCSX2 / PCEE2 / LRPS2 core options (automatically matched against advertised options)
+                // Configure PCSX2 / PCEE2 core options (strictly matched; no aggressive hacks that break color/audio)
                 val biosToUse = activeBios.ifBlank {
                     repo.listBiosFiles().firstOrNull { it.isMainRom }?.name.orEmpty()
                 }
                 if (biosToUse.isNotBlank()) {
                     LibretroNative.setCoreVar("pcsx2_bios", biosToUse)
                 }
+                val isLowTier = deviceProfile.tier == com.example.data.DeviceTier.LOW
                 LibretroNative.setCoreVar("pcsx2_fastboot", "enabled")
                 LibretroNative.setCoreVar("pcsx2_fast_boot", "enabled")
-                LibretroNative.setCoreVar("pcsx2_upscale_multiplier", resMultiplier)
+                LibretroNative.setCoreVar("pcsx2_upscale_multiplier", pcsx2ResMult)
                 LibretroNative.setCoreVar("pcsx2_enable_hw_hacks", "enabled")
                 LibretroNative.setCoreVar("pcsx2_renderer", if (hwTransform) "OpenGL" else "Software")
                 LibretroNative.setCoreVar("pcsx2_bilinear_filtering", if (linearFilter) "bilinear" else "nearest")
-                LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (disableSlowEffects) "-1" else "0")
-                LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "auto" || frameskip != "0") "1" else "0")
-                LibretroNative.setCoreVar("pcsx2_speedhacks_presets", if (fastMemory) "2" else "1")
+                // Keep 100% EE cycle rate & cycle skip off on balanced/high to prevent audio crackling & broken FX
+                LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (isLowTier && disableSlowEffects) "-1" else "0")
+                LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "2") "1" else "0")
+                LibretroNative.setCoreVar("pcsx2_speedhacks_presets", if (isLowTier) "2" else "1")
                 LibretroNative.setCoreVar("pcsx2_mipmapping", "basic")
+                LibretroNative.setCoreVar("pcsx2_mipmap", "basic")
                 LibretroNative.setCoreVar("pcsx2_fxaa", "disabled")
                 LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
                 LibretroNative.setCoreVar(
@@ -657,11 +656,13 @@ class EmulationActivity : ComponentActivity() {
             factory = { ctx ->
                 GLSurfaceView(ctx).apply {
                     setEGLContextClientVersion(glesMajor)
-                    holder.setFormat(PixelFormat.RGBX_8888)
+                    holder.setFormat(PixelFormat.RGBA_8888)
                     setEGLConfigChooser(TrueColorConfigChooser(glesMajor))
                     preserveEGLContextOnPause = true
                     setRenderer(object : GLSurfaceView.Renderer {
                         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                            fpsFrameCount = 0
+                            fpsLastTimeNs = 0L
                             try {
                                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                             } catch (_: Throwable) {
@@ -678,10 +679,10 @@ class EmulationActivity : ComponentActivity() {
                         }
 
                         override fun onDrawFrame(gl: GL10?) {
-                            LibretroNative.onDrawFrame()
+                            val emulated = LibretroNative.onDrawFrame()
                             val now = System.nanoTime()
                             if (fpsLastTimeNs == 0L) fpsLastTimeNs = now
-                            fpsFrameCount++
+                            if (emulated) fpsFrameCount++
                             val elapsed = now - fpsLastTimeNs
                             if (elapsed >= 1_000_000_000L) {
                                 val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()

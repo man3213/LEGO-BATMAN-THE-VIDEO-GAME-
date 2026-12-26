@@ -3,17 +3,18 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <android/log.h>
-#include <string>
-#include <vector>
-#include <unordered_map>
-#include <mutex>
+#include <algorithm>
 #include <atomic>
-#include <cstdarg>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstring>
 #include <fstream>
-#include <algorithm>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "libretro.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RetroBridgePS2", __VA_ARGS__)
@@ -21,18 +22,20 @@
 
 namespace {
     // -------------------------------------------------------------------------
-    // Low-latency lock-free SPSC stereo PCM ring buffer tuned for PS2 48 kHz
-    // Includes gentle dynamic drift correction (linear fractional resampling)
-    // + click-free crossfade catch-up so audio stays responsive AND eliminates
-    // delay buildup and crackling ("suara gremesek") on ARM64 Android devices.
+    // 1. Studio-grade lock-free SPSC stereo PCM ring buffer (48 kHz PS2 tuned)
+    //    - 65536 frames (~1.36 s @ 48 kHz) power-of-2 ring, zero overrun drops
+    //    - 4-point Catmull-Rom cubic Hermite resampling (no aliasing hiss)
+    //    - Deadband + ultra-gentle ±0.5% drift control (locked pitch)
+    //    - True waveform-to-waveform raised-cosine crossfade on catchup
+    //    - Exponential fade-out + linear fade-in on underrun/pause (no pops)
     // -------------------------------------------------------------------------
-    constexpr size_t AUDIO_RING_FRAMES = 32768;         // Power of 2 (~682 ms hard cap @ 48 kHz)
+    constexpr size_t AUDIO_RING_FRAMES = 65536;         // Power of 2 (~1.36 s @ 48 kHz)
     constexpr size_t AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-    constexpr size_t AUDIO_PREBUFFER_FRAMES = 2048;     // ~42.6 ms startup cushion for PS2 frame jitter
-    constexpr size_t AUDIO_TARGET_FRAMES = 2880;        // ~60 ms target steady-state latency
-    constexpr size_t AUDIO_MAX_LATENCY_FRAMES = 7200;   // ~150 ms high-water catch-up threshold
-    constexpr size_t AUDIO_CROSSFADE_FRAMES = 256;      // ~5.3 ms raised-cosine click-free crossfade
-    constexpr int32_t AUDIO_FADE_IN_FRAMES = 64;        // ~1.3 ms soft fade-in after underrun silence
+    constexpr size_t AUDIO_PREBUFFER_FRAMES = 2400;     // ~50 ms startup cushion
+    constexpr size_t AUDIO_TARGET_FRAMES = 3840;        // ~80 ms rock-solid steady state
+    constexpr size_t AUDIO_MAX_LATENCY_FRAMES = 11520;  // ~240 ms before catchup triggers
+    constexpr size_t AUDIO_CROSSFADE_FRAMES = 256;      // ~5.3 ms real-waveform crossfade
+    constexpr int32_t AUDIO_FADE_IN_FRAMES = 96;        // ~2.0 ms soft ramp after silence
     constexpr double AUDIO_PI = 3.14159265358979323846;
 
     int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
@@ -43,6 +46,7 @@ namespace {
     std::atomic<bool> g_audio_reopen_req{false};
     std::atomic<double> g_audio_sample_rate{48000.0};
     std::atomic<double> g_ratio_base{1.0};              // core_rate / device_rate
+    double g_opened_audio_rate = 0.0;
     double g_resample_phase = 0.0;
     double g_smoothed_step = 1.0;
     int32_t g_fade_in_remaining = 0;
@@ -94,8 +98,23 @@ namespace {
         g_ring_write.store(w + frames, std::memory_order_release);
     }
 
+    inline double hermite4(double y0, double y1, double y2, double y3, double t) {
+        double c0 = y1;
+        double c1 = 0.5 * (y2 - y0);
+        double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    inline int16_t clamp_pcm(double v) {
+        long r = std::lrint(v);
+        if (r < -32768L) return -32768;
+        if (r > 32767L) return 32767;
+        return static_cast<int16_t>(r);
+    }
+
     // -------------------------------------------------------------------------
-    // Dynamic AAudio bindings (API 26+ callback mode; builds cleanly on minSdk 24)
+    // 2. Dynamic AAudio bindings (API 26+ callback mode; builds on minSdk 24)
     // -------------------------------------------------------------------------
     struct AAudioStream;
     struct AAudioStreamBuilder;
@@ -105,6 +124,8 @@ namespace {
     constexpr int32_t AAUDIO_SHARING_MODE_SHARED_VAL = 1;
     constexpr int32_t AAUDIO_PERF_NONE_VAL = 10;
     constexpr int32_t AAUDIO_PERF_LOW_LATENCY_VAL = 12;
+    constexpr int32_t AAUDIO_USAGE_GAME_VAL = 14;
+    constexpr int32_t AAUDIO_CONTENT_TYPE_MUSIC_VAL = 2;
     constexpr int32_t AAUDIO_CALLBACK_RESULT_CONTINUE_VAL = 0;
 
     using aaudio_data_cb_t = int32_t (*)(AAudioStream*, void*, void*, int32_t);
@@ -120,6 +141,7 @@ namespace {
     using fn_get_i32 = int32_t (*)(AAudioStream*);
     using fn_set_stream_i32 = int32_t (*)(AAudioStream*, int32_t);
 
+    std::mutex g_audio_mutex;
     void *g_aaudio_lib = nullptr;
     AAudioStream *g_audio_stream = nullptr;
     fn_create_builder p_aaudio_create = nullptr;
@@ -128,6 +150,8 @@ namespace {
     fn_set_i32 p_aaudio_set_format = nullptr;
     fn_set_i32 p_aaudio_set_sharing = nullptr;
     fn_set_i32 p_aaudio_set_perf = nullptr;
+    fn_set_i32 p_aaudio_set_usage = nullptr;
+    fn_set_i32 p_aaudio_set_content = nullptr;
     fn_set_i32 p_aaudio_set_capacity = nullptr;
     fn_set_data_cb p_aaudio_set_data_cb = nullptr;
     fn_set_error_cb p_aaudio_set_error_cb = nullptr;
@@ -159,14 +183,14 @@ namespace {
             g_fade_in_remaining = 0;
             g_last_l = 0;
             g_last_r = 0;
-            std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
+            std::memset(out, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
             return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
         }
 
         if (g_paused.load(std::memory_order_relaxed)) {
             for (int32_t i = 0; i < numFrames; ++i) {
-                g_last_l = (int16_t)((g_last_l * 31) / 32);
-                g_last_r = (int16_t)((g_last_r * 31) / 32);
+                g_last_l = static_cast<int16_t>((g_last_l * 31) / 32);
+                g_last_r = static_cast<int16_t>((g_last_r * 31) / 32);
                 out[i * 2] = g_last_l;
                 out[i * 2 + 1] = g_last_r;
             }
@@ -177,7 +201,7 @@ namespace {
         size_t avail = ring_available_read();
         if (!g_audio_primed.load(std::memory_order_acquire)) {
             if (avail < AUDIO_PREBUFFER_FRAMES) {
-                std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
+                std::memset(out, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
                 g_resample_phase = 0.0;
                 g_smoothed_step = g_ratio_base.load(std::memory_order_relaxed);
                 g_fade_in_remaining = AUDIO_FADE_IN_FRAMES;
@@ -190,9 +214,8 @@ namespace {
         }
 
         size_t r = g_ring_read.load(std::memory_order_relaxed);
+        const size_t old_cursor = r;
         bool did_catchup = false;
-        int16_t fade_l = g_last_l;
-        int16_t fade_r = g_last_r;
 
         if (avail > AUDIO_MAX_LATENCY_FRAMES) {
             size_t skip = avail - AUDIO_TARGET_FRAMES;
@@ -203,15 +226,16 @@ namespace {
             did_catchup = true;
         }
 
-        // Low-pass smoothed drift control (<= ±1.2% inaudible shift) eliminates pitch jitter & crackles
-        double base_ratio = g_ratio_base.load(std::memory_order_relaxed);
-        double drift = ((double)avail - (double)AUDIO_TARGET_FRAMES) / (double)AUDIO_TARGET_FRAMES;
-        if (drift > 1.0) drift = 1.0;
-        if (drift < -1.0) drift = -1.0;
-        double target_step = base_ratio * (1.0 + drift * 0.012);
-        target_step = std::clamp(target_step, base_ratio * 0.988, base_ratio * 1.012);
-        g_smoothed_step = g_smoothed_step * 0.995 + target_step * 0.005;
-        double step = std::clamp(g_smoothed_step, 0.90, 1.10);
+        // Ultra-gentle drift control with ±15% deadband keeps pitch locked & crystal clear
+        const double base_ratio = g_ratio_base.load(std::memory_order_relaxed);
+        double drift = (static_cast<double>(avail) - static_cast<double>(AUDIO_TARGET_FRAMES)) /
+                       static_cast<double>(AUDIO_TARGET_FRAMES);
+        if (std::fabs(drift) < 0.15) drift = 0.0;
+        drift = std::clamp(drift, -1.0, 1.0);
+        double target_step = std::clamp(base_ratio * (1.0 + drift * 0.005),
+                                        base_ratio * 0.995, base_ratio * 1.005);
+        g_smoothed_step = g_smoothed_step * 0.997 + target_step * 0.003;
+        const double step = std::clamp(g_smoothed_step, 0.50, 2.00);
 
         int32_t produced = 0;
         double phase = g_resample_phase;
@@ -219,25 +243,40 @@ namespace {
         const size_t read_end = r + avail;
 
         while (produced < numFrames && (read_cursor + 1) < read_end) {
-            size_t idx0 = (read_cursor & AUDIO_RING_MASK) * 2;
-            size_t idx1 = ((read_cursor + 1) & AUDIO_RING_MASK) * 2;
-            double frac = phase;
-            double l = (double)g_audio_ring[idx0] * (1.0 - frac) + (double)g_audio_ring[idx1] * frac;
-            double rr = (double)g_audio_ring[idx0 + 1] * (1.0 - frac) + (double)g_audio_ring[idx1 + 1] * frac;
-            int16_t sl = (int16_t)std::clamp((int32_t)l, -32768, 32767);
-            int16_t sr = (int16_t)std::clamp((int32_t)rr, -32768, 32767);
+            double l_val, r_val;
+            const size_t i1 = (read_cursor & AUDIO_RING_MASK) * 2;
+            const size_t i2 = ((read_cursor + 1) & AUDIO_RING_MASK) * 2;
 
-            if (did_catchup && produced < (int32_t)AUDIO_CROSSFADE_FRAMES) {
-                double t = (double)(produced + 1) / (double)AUDIO_CROSSFADE_FRAMES;
-                double gain_new = 0.5 * (1.0 - std::cos(AUDIO_PI * t));
-                double gain_old = 1.0 - gain_new;
-                sl = (int16_t)std::clamp((int32_t)((double)fade_l * gain_old + (double)sl * gain_new), -32768, 32767);
-                sr = (int16_t)std::clamp((int32_t)((double)fade_r * gain_old + (double)sr * gain_new), -32768, 32767);
+            if (read_cursor > r && (read_cursor + 2) < read_end) {
+                const size_t i0 = ((read_cursor - 1) & AUDIO_RING_MASK) * 2;
+                const size_t i3 = ((read_cursor + 2) & AUDIO_RING_MASK) * 2;
+                l_val = hermite4(g_audio_ring[i0], g_audio_ring[i1], g_audio_ring[i2], g_audio_ring[i3], phase);
+                r_val = hermite4(g_audio_ring[i0 + 1], g_audio_ring[i1 + 1], g_audio_ring[i2 + 1], g_audio_ring[i3 + 1], phase);
+            } else {
+                l_val = static_cast<double>(g_audio_ring[i1]) * (1.0 - phase) +
+                        static_cast<double>(g_audio_ring[i2]) * phase;
+                r_val = static_cast<double>(g_audio_ring[i1 + 1]) * (1.0 - phase) +
+                        static_cast<double>(g_audio_ring[i2 + 1]) * phase;
+            }
+
+            int16_t sl = clamp_pcm(l_val);
+            int16_t sr = clamp_pcm(r_val);
+
+            if (did_catchup && produced < static_cast<int32_t>(AUDIO_CROSSFADE_FRAMES)) {
+                // Crossfade real continuing old waveform -> new waveform (zero DC thump!)
+                const size_t old_idx = ((old_cursor + static_cast<size_t>(produced)) & AUDIO_RING_MASK) * 2;
+                const double old_l = static_cast<double>(g_audio_ring[old_idx]);
+                const double old_r = static_cast<double>(g_audio_ring[old_idx + 1]);
+                const double t = static_cast<double>(produced + 1) / static_cast<double>(AUDIO_CROSSFADE_FRAMES);
+                const double gain_new = 0.5 * (1.0 - std::cos(AUDIO_PI * t));
+                const double gain_old = 1.0 - gain_new;
+                sl = clamp_pcm(old_l * gain_old + static_cast<double>(sl) * gain_new);
+                sr = clamp_pcm(old_r * gain_old + static_cast<double>(sr) * gain_new);
                 g_fade_in_remaining = 0;
             } else if (g_fade_in_remaining > 0) {
-                int32_t done = AUDIO_FADE_IN_FRAMES - g_fade_in_remaining + 1;
-                sl = (int16_t)((sl * done) / AUDIO_FADE_IN_FRAMES);
-                sr = (int16_t)((sr * done) / AUDIO_FADE_IN_FRAMES);
+                const int32_t done = AUDIO_FADE_IN_FRAMES - g_fade_in_remaining + 1;
+                sl = static_cast<int16_t>((static_cast<int32_t>(sl) * done) / AUDIO_FADE_IN_FRAMES);
+                sr = static_cast<int16_t>((static_cast<int32_t>(sr) * done) / AUDIO_FADE_IN_FRAMES);
                 g_fade_in_remaining--;
             }
 
@@ -248,16 +287,15 @@ namespace {
             produced++;
 
             phase += step;
-            size_t adv = (size_t)phase;
+            size_t adv = static_cast<size_t>(phase);
             if (adv > 0) {
                 read_cursor += adv;
-                phase -= (double)adv;
+                phase -= static_cast<double>(adv);
             }
         }
 
-        // Consume one final sample if only 1 remained and buffer wasn't full
         if (produced < numFrames && read_cursor < read_end) {
-            size_t idx = (read_cursor & AUDIO_RING_MASK) * 2;
+            const size_t idx = (read_cursor & AUDIO_RING_MASK) * 2;
             g_last_l = g_audio_ring[idx];
             g_last_r = g_audio_ring[idx + 1];
             out[produced * 2] = g_last_l;
@@ -271,10 +309,9 @@ namespace {
         g_resample_phase = phase;
 
         if (produced < numFrames) {
-            // Smooth exponential fade-out eliminates harsh pops/static ("gremesek") on frame drops
             for (int32_t i = produced; i < numFrames; ++i) {
-                g_last_l = (int16_t)((g_last_l * 63) / 64);
-                g_last_r = (int16_t)((g_last_r * 63) / 64);
+                g_last_l = static_cast<int16_t>((g_last_l * 63) / 64);
+                g_last_r = static_cast<int16_t>((g_last_r * 63) / 64);
                 out[i * 2] = g_last_l;
                 out[i * 2 + 1] = g_last_r;
             }
@@ -287,16 +324,7 @@ namespace {
         return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
     }
 
-    void close_audio() {
-        g_audio_reopen_req.store(false, std::memory_order_release);
-        if (g_audio_stream && p_aaudio_close) {
-            p_aaudio_close(g_audio_stream);
-            g_audio_stream = nullptr;
-        }
-        ring_reset_hard();
-    }
-
-    bool load_aaudio() {
+    bool load_aaudio_locked() {
         if (g_aaudio_lib) return p_aaudio_create != nullptr;
         g_aaudio_lib = dlopen("libaaudio.so", RTLD_LAZY);
         if (!g_aaudio_lib) return false;
@@ -306,6 +334,8 @@ namespace {
         p_aaudio_set_format = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setFormat");
         p_aaudio_set_sharing = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSharingMode");
         p_aaudio_set_perf = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setPerformanceMode");
+        p_aaudio_set_usage = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setUsage");
+        p_aaudio_set_content = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setContentType");
         p_aaudio_set_capacity = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setBufferCapacityInFrames");
         p_aaudio_set_data_cb = (fn_set_data_cb)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setDataCallback");
         p_aaudio_set_error_cb = (fn_set_error_cb)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setErrorCallback");
@@ -321,7 +351,7 @@ namespace {
                p_aaudio_delete_builder && p_aaudio_start && p_aaudio_close;
     }
 
-    bool open_aaudio_stream(int32_t targetRate, int32_t perfMode) {
+    bool open_aaudio_stream_locked(int32_t targetRate, int32_t perfMode) {
         AAudioStreamBuilder *builder = nullptr;
         if (p_aaudio_create(&builder) != AAUDIO_OK_VAL || !builder) return false;
         p_aaudio_set_rate(builder, targetRate);
@@ -329,7 +359,9 @@ namespace {
         p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
         if (p_aaudio_set_sharing) p_aaudio_set_sharing(builder, AAUDIO_SHARING_MODE_SHARED_VAL);
         if (p_aaudio_set_perf) p_aaudio_set_perf(builder, perfMode);
-        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 12288);
+        if (p_aaudio_set_usage) p_aaudio_set_usage(builder, AAUDIO_USAGE_GAME_VAL);
+        if (p_aaudio_set_content) p_aaudio_set_content(builder, AAUDIO_CONTENT_TYPE_MUSIC_VAL);
+        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 16384);
         p_aaudio_set_data_cb(builder, aaudio_data_callback, nullptr);
         if (p_aaudio_set_error_cb) p_aaudio_set_error_cb(builder, aaudio_error_callback, nullptr);
 
@@ -338,43 +370,60 @@ namespace {
         return res == AAUDIO_OK_VAL && g_audio_stream != nullptr;
     }
 
-    void init_audio(double sampleRate) {
-        g_audio_sample_rate.store(sampleRate, std::memory_order_relaxed);
-        close_audio();
+    void close_audio() {
+        std::lock_guard<std::mutex> lock(g_audio_mutex);
+        g_audio_reopen_req.store(false, std::memory_order_release);
+        if (g_audio_stream && p_aaudio_close) {
+            p_aaudio_close(g_audio_stream);
+            g_audio_stream = nullptr;
+        }
+        g_opened_audio_rate = 0.0;
         ring_reset_hard();
-        if (!load_aaudio()) {
+    }
+
+    void init_audio(double sampleRate) {
+        std::lock_guard<std::mutex> lock(g_audio_mutex);
+        const double safeRate = (sampleRate >= 16000.0 && sampleRate <= 96000.0) ? sampleRate : 48000.0;
+        g_audio_sample_rate.store(safeRate, std::memory_order_relaxed);
+        g_audio_reopen_req.store(false, std::memory_order_release);
+        if (g_audio_stream && p_aaudio_close) {
+            p_aaudio_close(g_audio_stream);
+            g_audio_stream = nullptr;
+        }
+        ring_reset_hard();
+        if (!load_aaudio_locked()) {
             LOGI("AAudio unavailable on this API level; continuing muted");
             return;
         }
-        int32_t targetRate = (sampleRate >= 16000.0 && sampleRate <= 96000.0) ? (int32_t)sampleRate : 48000;
-
-        // Try LOW_LATENCY first for responsive audio, fall back to NONE for crackle-free stability
-        bool opened = open_aaudio_stream(targetRate, AAUDIO_PERF_LOW_LATENCY_VAL);
+        const int32_t targetRate = static_cast<int32_t>(std::lrint(safeRate));
+        // LOW_LATENCY first, fall back to NONE for maximum stability across all SoCs
+        bool opened = open_aaudio_stream_locked(targetRate, AAUDIO_PERF_LOW_LATENCY_VAL);
         if (!opened) {
-            opened = open_aaudio_stream(targetRate, AAUDIO_PERF_NONE_VAL);
+            opened = open_aaudio_stream_locked(targetRate, AAUDIO_PERF_NONE_VAL);
         }
-
         if (opened && g_audio_stream) {
             int32_t burst = p_aaudio_get_burst ? p_aaudio_get_burst(g_audio_stream) : 256;
             if (p_aaudio_set_buf_size && burst > 0) {
-                int32_t desired = std::clamp(burst * 4, 1536, 3072);
+                int32_t desired = std::clamp(burst * 4, 2048, 4096);
                 p_aaudio_set_buf_size(g_audio_stream, desired);
             }
             int32_t actualRate = p_aaudio_get_rate ? p_aaudio_get_rate(g_audio_stream) : targetRate;
-            double ratio = (actualRate > 0) ? (sampleRate / (double)actualRate) : 1.0;
+            g_opened_audio_rate = (actualRate > 0) ? static_cast<double>(actualRate) : safeRate;
+            double ratio = (g_opened_audio_rate > 0.0) ? (safeRate / g_opened_audio_rate) : 1.0;
             g_ratio_base.store(ratio, std::memory_order_relaxed);
             g_smoothed_step = ratio;
-            LOGI("AAudio PS2 stream opened: req=%dHz actual=%dHz burst=%d ratio=%.4f",
-                 targetRate, actualRate, burst, ratio);
+            LOGI("AAudio PS2 stream ready: core=%.1fHz device=%.1fHz burst=%d ratio=%.5f",
+                 safeRate, g_opened_audio_rate, burst, ratio);
             p_aaudio_start(g_audio_stream);
         } else {
             LOGE("AAudio openStream failed");
             g_audio_stream = nullptr;
+            g_opened_audio_rate = 0.0;
         }
     }
 
     // -------------------------------------------------------------------------
-    // Core function pointers & state
+    // 3. Libretro core function pointers, timing pacer, & graphics state
     // -------------------------------------------------------------------------
     void *g_core_handle = nullptr;
     void (*p_retro_init)(void) = nullptr;
@@ -396,12 +445,13 @@ namespace {
 
     std::string g_core_path, g_game_path, g_system_dir, g_save_dir;
     std::string g_last_error;
+    std::unordered_map<std::string, std::string> g_requested_vars;
     std::unordered_map<std::string, std::string> g_vars;
     std::unordered_map<std::string, std::vector<std::string>> g_allowed_values;
     std::mutex g_mutex;
 
     retro_hw_render_callback g_hw_render = {};
-    enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
+    enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 
     std::atomic<uint32_t> g_buttons{0};
     std::atomic<int16_t> g_analog_lx{0};
@@ -412,12 +462,22 @@ namespace {
     std::atomic<bool> g_vars_updated{false};
     std::atomic<int> g_aspect_mode{0};
     std::atomic<bool> g_linear_filter{true};
-    std::atomic<int> g_fbo_max_w{640};
-    std::atomic<int> g_fbo_max_h{448};
+    std::atomic<int> g_fbo_max_w{1280};
+    std::atomic<int> g_fbo_max_h{896};
+    std::atomic<bool> g_fbo_resize_req{false};
+    std::atomic<int> g_fbo_req_w{1280};
+    std::atomic<int> g_fbo_req_h{896};
 
     std::atomic<int> g_screen_w{1280};
     std::atomic<int> g_screen_h{720};
+    std::atomic<double> g_core_fps{59.94};
+    std::atomic<float> g_core_aspect{0.0f};
+    std::chrono::steady_clock::time_point g_next_frame_time{};
+    bool g_pacer_initialized = false;
+
     int g_active_fbo_w = 640, g_active_fbo_h = 448;
+    bool g_active_fbo_rgba8 = false, g_active_fbo_d24s8 = false;
+    int g_max_gl_dim = 2048;
     bool g_is_gles3 = true;
 
     GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
@@ -430,12 +490,14 @@ namespace {
 
     float g_cached_u = -1.f, g_cached_v = -1.f;
     int g_cached_w = -1, g_cached_h = -1, g_cached_aspect = -1;
+    float g_cached_core_aspect = -1.f;
     bool g_cached_flip = false;
     GLuint g_cached_tex = 0;
     bool g_cached_filter = true;
     float g_last_u_max = 1.0f, g_last_v_max = 1.0f;
     bool g_last_flip = true;
     bool g_last_swap_rb = false;
+    bool g_has_valid_frame = false;
 
     void reset_core_symbols() {
         p_retro_init = nullptr;
@@ -457,7 +519,8 @@ namespace {
     }
 
     std::string to_lower(std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return s;
     }
 
@@ -468,38 +531,42 @@ namespace {
         return s.substr(a, b - a + 1);
     }
 
-    void resolve_variable_against_allowed(const std::string &key, const std::vector<std::string> &allowed) {
+    bool is_boundary_char(char c) {
+        return c == ' ' || c == '\t' || c == '(' || c == ')' || c == '_' || c == '-' || c == ':' || c == '%';
+    }
+
+    // Strict option matching: exact first, then word-boundary prefix (never "1" -> "10"),
+    // then keep core's own tested default rather than forcing allowed[0]!
+    void resolve_variable(const std::string &key,
+                          const std::vector<std::string> &allowed,
+                          const std::string &coreDefault) {
         if (allowed.empty()) return;
-        auto it = g_vars.find(key);
-        if (it == g_vars.end()) {
-            g_vars[key] = allowed[0];
+        const std::string fallback = !coreDefault.empty() ? coreDefault : allowed[0];
+        auto reqIt = g_requested_vars.find(key);
+        if (reqIt == g_requested_vars.end()) {
+            g_vars[key] = fallback;
             return;
         }
-        std::string reqLow = to_lower(trim(it->second));
+        const std::string reqLow = to_lower(trim(reqIt->second));
         for (const auto &opt : allowed) {
             if (to_lower(opt) == reqLow) {
-                it->second = opt;
+                g_vars[key] = opt;
                 return;
             }
         }
-        for (const auto &opt : allowed) {
-            std::string ol = to_lower(opt);
-            if (!reqLow.empty() && ol.rfind(reqLow, 0) == 0) {
-                LOGI("CoreVar prefix match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
-                it->second = opt;
-                return;
+        if (!reqLow.empty()) {
+            for (const auto &opt : allowed) {
+                const std::string ol = to_lower(opt);
+                if (ol.size() > reqLow.size() && ol.rfind(reqLow, 0) == 0 && is_boundary_char(ol[reqLow.size()])) {
+                    LOGI("CoreOpt prefix %s: '%s' -> '%s'", key.c_str(), reqIt->second.c_str(), opt.c_str());
+                    g_vars[key] = opt;
+                    return;
+                }
             }
         }
-        for (const auto &opt : allowed) {
-            std::string ol = to_lower(opt);
-            if (!reqLow.empty() && ol.find(reqLow) != std::string::npos) {
-                LOGI("CoreVar contains match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
-                it->second = opt;
-                return;
-            }
-        }
-        LOGI("CoreVar unmatched %s='%s', keeping core default '%s'", key.c_str(), it->second.c_str(), allowed[0].c_str());
-        it->second = allowed[0];
+        LOGI("CoreOpt unmatched %s='%s', preserving core default '%s'",
+             key.c_str(), reqIt->second.c_str(), fallback.c_str());
+        g_vars[key] = fallback;
     }
 
     void parse_set_variables(const struct retro_variable *vars) {
@@ -525,12 +592,64 @@ namespace {
             if (!allowed.empty()) {
                 std::string key(v->key);
                 g_allowed_values[key] = allowed;
-                resolve_variable_against_allowed(key, allowed);
-                auto chosen = g_vars.find(key);
-                LOGI("CoreOpt %s = '%s'", key.c_str(), chosen != g_vars.end() ? chosen->second.c_str() : "");
+                resolve_variable(key, allowed, allowed[0]);
+                LOGI("CoreOpt %s = '%s'", key.c_str(), g_vars[key].c_str());
             }
         }
         g_vars_updated = true;
+    }
+
+    void parse_core_options_v1(const struct retro_core_option_definition *defs) {
+        if (!defs) return;
+        for (const struct retro_core_option_definition *d = defs; d->key != nullptr; ++d) {
+            std::vector<std::string> allowed;
+            for (int i = 0; i < RETRO_NUM_CORE_OPTION_VALUES_MAX; ++i) {
+                if (!d->values[i].value) break;
+                allowed.emplace_back(d->values[i].value);
+            }
+            if (!allowed.empty()) {
+                std::string key(d->key);
+                std::string defVal = d->default_value ? std::string(d->default_value) : allowed[0];
+                g_allowed_values[key] = allowed;
+                resolve_variable(key, allowed, defVal);
+                LOGI("CoreOptV1 %s = '%s'", key.c_str(), g_vars[key].c_str());
+            }
+        }
+        g_vars_updated = true;
+    }
+
+    void apply_av_info(const struct retro_system_av_info *av, bool allowAudioReopen) {
+        if (!av) return;
+        if (av->timing.fps >= 20.0 && av->timing.fps <= 75.0) {
+            g_core_fps.store(av->timing.fps, std::memory_order_relaxed);
+            g_pacer_initialized = false;
+        }
+        if (av->geometry.aspect_ratio > 0.2f && av->geometry.aspect_ratio < 5.0f) {
+            g_core_aspect.store(av->geometry.aspect_ratio, std::memory_order_relaxed);
+        }
+        if (av->timing.sample_rate >= 16000.0 && av->timing.sample_rate <= 96000.0) {
+            const double newRate = av->timing.sample_rate;
+            g_audio_sample_rate.store(newRate, std::memory_order_relaxed);
+            if (g_opened_audio_rate > 0.0) {
+                const double diff = std::fabs(newRate - g_opened_audio_rate);
+                if (allowAudioReopen && diff > 500.0) {
+                    g_audio_reopen_req.store(true, std::memory_order_release);
+                } else {
+                    g_ratio_base.store(newRate / g_opened_audio_rate, std::memory_order_relaxed);
+                }
+            }
+        }
+        const int needW = static_cast<int>(std::max(av->geometry.max_width, av->geometry.base_width));
+        const int needH = static_cast<int>(std::max(av->geometry.max_height, av->geometry.base_height));
+        if (needW > g_active_fbo_w || needH > g_active_fbo_h) {
+            const int cappedW = std::clamp(needW, 640, std::min(g_max_gl_dim, 2560));
+            const int cappedH = std::clamp(needH, 448, std::min(g_max_gl_dim, 2048));
+            if (cappedW > g_active_fbo_w || cappedH > g_active_fbo_h) {
+                g_fbo_req_w.store(std::max(cappedW, g_active_fbo_w), std::memory_order_relaxed);
+                g_fbo_req_h.store(std::max(cappedH, g_active_fbo_h), std::memory_order_relaxed);
+                g_fbo_resize_req.store(true, std::memory_order_release);
+            }
+        }
     }
 
     void core_log(enum retro_log_level level, const char *fmt, ...) {
@@ -543,9 +662,9 @@ namespace {
         va_end(ap);
     }
 
-    uintptr_t get_current_fb() { return (uintptr_t)g_fbo; }
+    uintptr_t get_current_fb() { return static_cast<uintptr_t>(g_fbo); }
     retro_proc_address_t get_proc_addr(const char *sym) {
-        return (retro_proc_address_t)eglGetProcAddress(sym);
+        return reinterpret_cast<retro_proc_address_t>(eglGetProcAddress(sym));
     }
 
     void destroy_gl_resources() {
@@ -569,6 +688,7 @@ namespace {
         g_cached_tex = 0;
         g_cached_w = -1;
         g_cached_h = -1;
+        g_has_valid_frame = false;
     }
 
     GLuint compile_shader(GLenum type, const char *src) {
@@ -588,15 +708,15 @@ namespace {
         return s;
     }
 
-    bool build_fbo(int w, int h, bool tryDepth24Stencil8, bool useRgba8) {
-        if (g_fbo) { glDeleteFramebuffers(1, &g_fbo); g_fbo = 0; }
-        if (g_fbo_rbo) { glDeleteRenderbuffers(1, &g_fbo_rbo); g_fbo_rbo = 0; }
-        if (g_fbo_tex) { glDeleteTextures(1, &g_fbo_tex); g_fbo_tex = 0; }
+    bool allocate_fbo_storage(int w, int h, bool tryDepth24Stencil8, bool useRgba8) {
+        if (!g_fbo) glGenFramebuffers(1, &g_fbo);
+        if (!g_fbo_tex) glGenTextures(1, &g_fbo_tex);
+        if (!g_fbo_rbo) glGenRenderbuffers(1, &g_fbo_rbo);
 
-        GLint filter = g_linear_filter.load() ? GL_LINEAR : GL_NEAREST;
-        GLint colorInternalFmt = useRgba8 ? GL_RGBA8 : GL_RGBA;
+        const GLint filter = g_linear_filter.load(std::memory_order_relaxed) ? GL_LINEAR : GL_NEAREST;
+        const GLint colorInternalFmt = useRgba8 ? GL_RGBA8 : GL_RGBA;
+        const GLenum rboFmt = tryDepth24Stencil8 ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT16;
 
-        glGenTextures(1, &g_fbo_tex);
         glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, colorInternalFmt, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -604,23 +724,20 @@ namespace {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-        glGenRenderbuffers(1, &g_fbo_rbo);
         glBindRenderbuffer(GL_RENDERBUFFER, g_fbo_rbo);
-        GLenum rboFmt = tryDepth24Stencil8 ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT16;
         glRenderbufferStorage(GL_RENDERBUFFER, rboFmt, w, h);
 
-        glGenFramebuffers(1, &g_fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
         if (tryDepth24Stencil8) {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
         } else {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
         }
 
-        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         if (status == GL_FRAMEBUFFER_COMPLETE) {
-            // Clear uninitialized VRAM so the first frame has zero rainbow/color artifacts
             glDisable(GL_SCISSOR_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -630,7 +747,10 @@ namespace {
             glBindTexture(GL_TEXTURE_2D, 0);
             g_active_fbo_w = w;
             g_active_fbo_h = h;
-            g_cached_filter = g_linear_filter.load();
+            g_active_fbo_rgba8 = useRgba8;
+            g_active_fbo_d24s8 = tryDepth24Stencil8;
+            g_cached_filter = g_linear_filter.load(std::memory_order_relaxed);
+            g_cached_w = -1; // Force UV recompute
             LOGI("PS2 FBO ready: %dx%d (rgba8=%d depth24s8=%d)", w, h, useRgba8 ? 1 : 0, tryDepth24Stencil8 ? 1 : 0);
             return true;
         }
@@ -640,12 +760,33 @@ namespace {
         return false;
     }
 
+    bool ensure_fbo_size(int w, int h) {
+        const int maxCap = std::min(g_max_gl_dim, 2560);
+        const int safeW = std::clamp(w, 640, maxCap);
+        const int safeH = std::clamp(h, 448, std::min(g_max_gl_dim, 2048));
+        if (g_fbo && safeW <= g_active_fbo_w && safeH <= g_active_fbo_h) {
+            return true;
+        }
+        return (g_is_gles3 && allocate_fbo_storage(safeW, safeH, true, true))
+            || allocate_fbo_storage(safeW, safeH, g_is_gles3, false)
+            || allocate_fbo_storage(safeW, safeH, false, false)
+            || (g_is_gles3 && allocate_fbo_storage(1280, 896, true, true))
+            || allocate_fbo_storage(1280, 896, false, false)
+            || allocate_fbo_storage(640, 512, false, false)
+            || allocate_fbo_storage(640, 448, false, false);
+    }
+
     bool setup_gl_resources() {
         destroy_gl_resources();
 
         const char *verStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
         g_is_gles3 = (verStr && std::string(verStr).find("ES 3") != std::string::npos);
-        LOGI("GL version: %s (GLES3=%d)", verStr ? verStr : "unknown", g_is_gles3 ? 1 : 0);
+
+        GLint maxTex = 2048, maxRbo = 2048;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+        glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxRbo);
+        g_max_gl_dim = std::max(1024, std::min(maxTex, maxRbo));
+        LOGI("GL version: %s (GLES3=%d maxDim=%d)", verStr ? verStr : "unknown", g_is_gles3 ? 1 : 0, g_max_gl_dim);
 
         const char *vsSrc =
             "attribute vec2 aPos;\n"
@@ -653,7 +794,11 @@ namespace {
             "varying vec2 vUv;\n"
             "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUv = aUv; }\n";
         const char *fsSrc =
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+            "precision highp float;\n"
+            "#else\n"
             "precision mediump float;\n"
+            "#endif\n"
             "varying vec2 vUv;\n"
             "uniform sampler2D uTex;\n"
             "uniform float uSwapRB;\n"
@@ -694,21 +839,13 @@ namespace {
         g_uni_swap_rb = glGetUniformLocation(g_program, "uSwapRB");
         glGenBuffers(1, &g_vbo);
 
-        int reqW = g_fbo_max_w.load();
-        int reqH = g_fbo_max_h.load();
-        bool fboOk = (g_is_gles3 && build_fbo(reqW, reqH, true, true))
-                  || build_fbo(reqW, reqH, g_is_gles3, false)
-                  || build_fbo(reqW, reqH, false, false)
-                  || (g_is_gles3 && build_fbo(1280, 896, true, true))
-                  || build_fbo(1280, 896, false, false)
-                  || build_fbo(640, 448, false, false);
-        if (!fboOk) {
+        if (!ensure_fbo_size(g_fbo_max_w.load(), g_fbo_max_h.load())) {
             g_last_error = "GPU tidak mendukung framebuffer yang dibutuhkan untuk PS2.";
             destroy_gl_resources();
             return false;
         }
 
-        GLint filter = g_linear_filter.load() ? GL_LINEAR : GL_NEAREST;
+        const GLint filter = g_linear_filter.load(std::memory_order_relaxed) ? GL_LINEAR : GL_NEAREST;
         glGenTextures(1, &g_sw_tex);
         glBindTexture(GL_TEXTURE_2D, g_sw_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -722,38 +859,57 @@ namespace {
     bool env_cb(unsigned cmd, void *data) {
         switch (cmd) {
             case RETRO_ENVIRONMENT_GET_CAN_DUPE:
-                if (data) *(bool*)data = true;
+                if (data) *static_cast<bool*>(data) = true;
                 return true;
             case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
             case RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY:
-                if (data) *(const char**)data = g_system_dir.c_str();
+                if (data) *static_cast<const char**>(data) = g_system_dir.c_str();
                 return true;
             case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
-                if (data) *(const char**)data = g_save_dir.c_str();
+                if (data) *static_cast<const char**>(data) = g_save_dir.c_str();
                 return true;
             case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH:
-                if (data) *(const char**)data = g_core_path.c_str();
+                if (data) *static_cast<const char**>(data) = g_core_path.c_str();
+                return true;
+            case RETRO_ENVIRONMENT_GET_USERNAME:
+                if (data) *static_cast<const char**>(data) = "Player";
+                return true;
+            case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+                if (data) *static_cast<int*>(data) = 3; // bit0=video, bit1=audio
+                return true;
+            case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+                return true;
+            case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
+                if (data) *static_cast<bool*>(data) = false;
                 return true;
             case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
-                if (data) g_pixel_format = *(enum retro_pixel_format*)data;
+                if (data) g_pixel_format = *static_cast<enum retro_pixel_format*>(data);
                 return true;
             case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
-                if (data) ((struct retro_log_callback*)data)->log = core_log;
+                if (data) static_cast<struct retro_log_callback*>(data)->log = core_log;
                 return true;
             case RETRO_ENVIRONMENT_GET_LANGUAGE:
-                if (data) *(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
+                if (data) *static_cast<unsigned*>(data) = RETRO_LANGUAGE_ENGLISH;
                 return true;
             case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-                if (data) *(unsigned*)data = 0; // Uses legacy retro_variable for clean smart matching
+                if (data) *static_cast<unsigned*>(data) = 0; // Prefer legacy retro_variable strings
                 return true;
             case RETRO_ENVIRONMENT_SET_VARIABLES:
                 parse_set_variables(static_cast<const struct retro_variable*>(data));
                 return true;
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
+                parse_core_options_v1(static_cast<const struct retro_core_option_definition*>(data));
+                return true;
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL: {
+                auto *intl = static_cast<const struct retro_core_options_intl*>(data);
+                if (intl && intl->us) parse_core_options_v1(intl->us);
+                return true;
+            }
             case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-                if (data) *(bool*)data = g_vars_updated.exchange(false);
+                if (data) *static_cast<bool*>(data) = g_vars_updated.exchange(false);
                 return true;
             case RETRO_ENVIRONMENT_GET_VARIABLE: {
-                auto *var = (struct retro_variable*)data;
+                auto *var = static_cast<struct retro_variable*>(data);
                 if (!var || !var->key) return false;
                 auto it = g_vars.find(var->key);
                 if (it != g_vars.end()) {
@@ -764,12 +920,12 @@ namespace {
             }
             case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
                 if (data) {
-                    *(unsigned*)data = g_is_gles3 ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGLES2;
+                    *static_cast<unsigned*>(data) = g_is_gles3 ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGLES2;
                     return true;
                 }
                 return false;
             case RETRO_ENVIRONMENT_SET_HW_RENDER: {
-                auto *cb = (struct retro_hw_render_callback*)data;
+                auto *cb = static_cast<struct retro_hw_render_callback*>(data);
                 if (!cb) return false;
                 if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) return false;
                 if (!g_is_gles3 && cb->context_type == RETRO_HW_CONTEXT_OPENGLES3) return false;
@@ -778,8 +934,27 @@ namespace {
                 g_hw_render = *cb;
                 return true;
             }
+            case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+                apply_av_info(static_cast<const struct retro_system_av_info*>(data), true);
+                return true;
+            case RETRO_ENVIRONMENT_SET_GEOMETRY: {
+                auto *geo = static_cast<const struct retro_game_geometry*>(data);
+                if (geo) {
+                    if (geo->aspect_ratio > 0.2f && geo->aspect_ratio < 5.0f) {
+                        g_core_aspect.store(geo->aspect_ratio, std::memory_order_relaxed);
+                    }
+                    const int needW = static_cast<int>(std::max(geo->max_width, geo->base_width));
+                    const int needH = static_cast<int>(std::max(geo->max_height, geo->base_height));
+                    if (needW > g_active_fbo_w || needH > g_active_fbo_h) {
+                        g_fbo_req_w.store(std::max(needW, g_active_fbo_w), std::memory_order_relaxed);
+                        g_fbo_req_h.store(std::max(needH, g_active_fbo_h), std::memory_order_relaxed);
+                        g_fbo_resize_req.store(true, std::memory_order_release);
+                    }
+                }
+                return true;
+            }
             case RETRO_ENVIRONMENT_SET_MESSAGE: {
-                auto *msg = (const struct retro_message*)data;
+                auto *msg = static_cast<const struct retro_message*>(data);
                 if (msg && msg->msg) LOGI("Core: %s", msg->msg);
                 return true;
             }
@@ -787,39 +962,45 @@ namespace {
                 g_game_loaded = false;
                 return true;
             case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
-            case RETRO_ENVIRONMENT_SET_GEOMETRY:
-            case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
             case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
-            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
-            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
                 return true;
             default:
                 return false;
         }
     }
 
+    // Complete GLES2/GLES3 state-isolated presentation quad with Clear-Before-Draw (Mali/Adreno TBDR optimal)
     void draw_textured_quad(GLuint tex, float uMax, float vMax, bool flipY, bool swapRB) {
-        int sw = g_screen_w.load(std::memory_order_relaxed);
-        int sh = g_screen_h.load(std::memory_order_relaxed);
-        if (sw <= 0 || sh <= 0 || !g_program || !g_vbo) return;
+        const int sw = g_screen_w.load(std::memory_order_relaxed);
+        const int sh = g_screen_h.load(std::memory_order_relaxed);
+        if (sw <= 0 || sh <= 0 || !g_program || !g_vbo || !tex) return;
 
-        // Snapshot HW-core GL state so our presentation pass never corrupts colors, blending, or meshes
-        GLint prevFbo = 0;
+        GLint prevDrawFbo = 0, prevReadFbo = 0;
         GLint prevProgram = 0;
         GLint prevActiveTex = GL_TEXTURE0;
         GLint prevTex = 0;
+        GLint prevSampler = 0;
         GLint prevArrayBuf = 0;
         GLint prevVao = 0;
+        GLint prevDiv0 = 0, prevDiv1 = 0;
         GLint prevViewport[4] = {0, 0, sw, sh};
         GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
 
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+        if (g_is_gles3) {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        } else {
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        }
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
         glActiveTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        if (g_is_gles3) {
+            glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        }
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
-        if (g_is_gles3) glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_VIEWPORT, prevViewport);
         glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
 
@@ -831,8 +1012,19 @@ namespace {
         const GLboolean prevDither = glIsEnabled(GL_DITHER);
         const GLboolean prevPolyOffset = glIsEnabled(GL_POLYGON_OFFSET_FILL);
         const GLboolean prevAlphaToCov = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        const GLboolean prevSampleCov = glIsEnabled(GL_SAMPLE_COVERAGE);
+        const GLboolean prevRastDiscard = g_is_gles3 ? glIsEnabled(GL_RASTERIZER_DISCARD) : GL_FALSE;
 
-        if (g_is_gles3) glBindVertexArray(0);
+        if (g_is_gles3) {
+            glBindVertexArray(0);
+            glGetVertexAttribiv(g_attr_pos, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &prevDiv0);
+            glGetVertexAttribiv(g_attr_uv, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &prevDiv1);
+            if (prevDiv0 != 0) glVertexAttribDivisor(g_attr_pos, 0);
+            if (prevDiv1 != 0) glVertexAttribDivisor(g_attr_uv, 0);
+            if (prevSampler != 0) glBindSampler(0, 0);
+            if (prevRastDiscard) glDisable(GL_RASTERIZER_DISCARD);
+        }
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, sw, sh);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -844,30 +1036,32 @@ namespace {
         if (prevDither) glDisable(GL_DITHER);
         if (prevPolyOffset) glDisable(GL_POLYGON_OFFSET_FILL);
         if (prevAlphaToCov) glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        if (prevSampleCov) glDisable(GL_SAMPLE_COVERAGE);
 
-        int mode = g_aspect_mode.load(std::memory_order_relaxed);
-        bool lin = g_linear_filter.load(std::memory_order_relaxed);
+        // Always clear on TBDR GPUs (Mali/Adreno) so driver avoids loading previous frame from RAM
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
 
-        float targetAspect = (mode == 1) ? (4.0f / 3.0f)
-                           : (mode == 2) ? ((float)sw / (float)sh)
-                           : (16.0f / 9.0f);
-        float screenAspect = (float)sw / (float)sh;
+        const int mode = g_aspect_mode.load(std::memory_order_relaxed);
+        const bool lin = g_linear_filter.load(std::memory_order_relaxed);
+        const float coreAsp = g_core_aspect.load(std::memory_order_relaxed);
+
+        const float targetAspect = (mode == 1) ? (4.0f / 3.0f)
+                                 : (mode == 2) ? (static_cast<float>(sw) / static_cast<float>(sh))
+                                 : (coreAsp > 1.5f ? coreAsp : (16.0f / 9.0f));
+        const float screenAspect = static_cast<float>(sw) / static_cast<float>(sh);
         float sx = 1.0f, sy = 1.0f;
         if (screenAspect > targetAspect) sx = targetAspect / screenAspect;
         else sy = screenAspect / targetAspect;
 
-        // Skip full-screen TBDR clear when the presented quad fills the entire viewport
-        if (sx < 0.999f || sy < 0.999f) {
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
-
         glUseProgram(g_program);
         glBindTexture(GL_TEXTURE_2D, tex);
         if (tex != g_cached_tex || lin != g_cached_filter) {
-            GLint filter = lin ? GL_LINEAR : GL_NEAREST;
+            const GLint filter = lin ? GL_LINEAR : GL_NEAREST;
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             g_cached_tex = tex;
             g_cached_filter = lin;
         }
@@ -877,10 +1071,11 @@ namespace {
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         if (sw != g_cached_w || sh != g_cached_h ||
             mode != g_cached_aspect || flipY != g_cached_flip ||
+            std::fabs(coreAsp - g_cached_core_aspect) > 0.001f ||
             std::fabs(uMax - g_cached_u) > 0.0001f || std::fabs(vMax - g_cached_v) > 0.0001f) {
-            float v0 = flipY ? vMax : 0.0f;
-            float v1 = flipY ? 0.0f : vMax;
-            float verts[] = {
+            const float v0 = flipY ? vMax : 0.0f;
+            const float v1 = flipY ? 0.0f : vMax;
+            const float verts[] = {
                 -sx, -sy, 0.0f, v0,
                  sx, -sy, uMax, v0,
                 -sx,  sy, 0.0f, v1,
@@ -890,6 +1085,7 @@ namespace {
             g_cached_w = sw;
             g_cached_h = sh;
             g_cached_aspect = mode;
+            g_cached_core_aspect = coreAsp;
             g_cached_flip = flipY;
             g_cached_u = uMax;
             g_cached_v = vMax;
@@ -907,14 +1103,24 @@ namespace {
         g_last_v_max = vMax;
         g_last_flip = flipY;
         g_last_swap_rb = swapRB;
+        g_has_valid_frame = true;
 
-        // Restore HW-core GL state cleanly
-        glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prevArrayBuf);
-        if (g_is_gles3) glBindVertexArray((GLuint)prevVao);
-        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
-        glActiveTexture((GLenum)prevActiveTex);
-        glUseProgram((GLuint)prevProgram);
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+        // Restore complete HW-core GL state cleanly
+        if (g_is_gles3) {
+            if (prevDiv0 != 0) glVertexAttribDivisor(g_attr_pos, static_cast<GLuint>(prevDiv0));
+            if (prevDiv1 != 0) glVertexAttribDivisor(g_attr_uv, static_cast<GLuint>(prevDiv1));
+            glBindVertexArray(static_cast<GLuint>(prevVao));
+            if (prevSampler != 0) glBindSampler(0, static_cast<GLuint>(prevSampler));
+            if (prevRastDiscard) glEnable(GL_RASTERIZER_DISCARD);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrayBuf));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+        glActiveTexture(static_cast<GLenum>(prevActiveTex));
+        glUseProgram(static_cast<GLuint>(prevProgram));
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
         if (prevBlend) glEnable(GL_BLEND);
@@ -925,115 +1131,136 @@ namespace {
         if (prevDither) glEnable(GL_DITHER);
         if (prevPolyOffset) glEnable(GL_POLYGON_OFFSET_FILL);
         if (prevAlphaToCov) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        if (prevSampleCov) glEnable(GL_SAMPLE_COVERAGE);
     }
 
     void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
         if (!data) {
-            // Libretro frame duplication: redraw last valid frame to prevent black flicker on GLSurfaceView
-            if (g_cached_tex != 0) {
+            if (g_has_valid_frame && g_cached_tex != 0) {
                 draw_textured_quad(g_cached_tex, g_last_u_max, g_last_v_max, g_last_flip, g_last_swap_rb);
             }
             return;
         }
         if (width == 0 || height == 0) return;
+
         if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-            float uMax = (float)width / (float)g_active_fbo_w;
-            float vMax = (float)height / (float)g_active_fbo_h;
+            float uMax = static_cast<float>(width) / static_cast<float>(g_active_fbo_w);
+            float vMax = static_cast<float>(height) / static_cast<float>(g_active_fbo_h);
             if (uMax > 1.0f) uMax = 1.0f;
             if (vMax > 1.0f) vMax = 1.0f;
+            // Remember larger frames so next frame grows FBO if core exceeded initial size
+            if (static_cast<int>(width) > g_active_fbo_w || static_cast<int>(height) > g_active_fbo_h) {
+                g_fbo_req_w.store(std::max(static_cast<int>(width), g_active_fbo_w), std::memory_order_relaxed);
+                g_fbo_req_h.store(std::max(static_cast<int>(height), g_active_fbo_h), std::memory_order_relaxed);
+                g_fbo_resize_req.store(true, std::memory_order_release);
+            }
             draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin, false);
-        } else {
-            const bool isXrgb = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888);
-            const bool is1555 = (g_pixel_format == RETRO_PIXEL_FORMAT_0RGB1555);
-            const size_t bpp = isXrgb ? 4 : 2;
-            const int fmtId = isXrgb ? 1 : 0;
-            const size_t rowBytes = (size_t)width * bpp;
-            const size_t srcPitch = (pitch > 0) ? pitch : rowBytes;
-
-            const void *uploadPtr = data;
-            size_t uploadRowLength = 0;
-
-            if (is1555) {
-                const size_t totalPx = (size_t)width * (size_t)height;
-                if (g_sw_conv_buf.size() < totalPx) g_sw_conv_buf.resize(totalPx);
-                const uint8_t *srcBytes = static_cast<const uint8_t*>(data);
-                for (unsigned y = 0; y < height; ++y) {
-                    const uint16_t *src = reinterpret_cast<const uint16_t*>(srcBytes + (size_t)y * srcPitch);
-                    uint16_t *dst = g_sw_conv_buf.data() + (size_t)y * width;
-                    for (unsigned x = 0; x < width; ++x) {
-                        uint16_t p = src[x];
-                        uint16_t r5 = (p >> 10) & 0x1Fu;
-                        uint16_t g5 = (p >> 5) & 0x1Fu;
-                        uint16_t b5 = p & 0x1Fu;
-                        dst[x] = (uint16_t)((r5 << 11) | (g5 << 6) | ((g5 >> 4) << 5) | b5);
-                    }
-                }
-                uploadPtr = g_sw_conv_buf.data();
-                uploadRowLength = 0;
-            } else if (g_is_gles3 && srcPitch > rowBytes) {
-                uploadRowLength = srcPitch / bpp;
-            } else if (!g_is_gles3 && srcPitch > rowBytes) {
-                const size_t totalBytes = rowBytes * (size_t)height;
-                if (g_sw_row_buf.size() < totalBytes) g_sw_row_buf.resize(totalBytes);
-                const uint8_t *srcBytes = static_cast<const uint8_t*>(data);
-                for (unsigned y = 0; y < height; ++y) {
-                    std::memcpy(g_sw_row_buf.data() + (size_t)y * rowBytes, srcBytes + (size_t)y * srcPitch, rowBytes);
-                }
-                uploadPtr = g_sw_row_buf.data();
-                uploadRowLength = 0;
-            }
-
-            GLint prevActiveTex = GL_TEXTURE0;
-            glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
-            glActiveTexture(GL_TEXTURE0);
-            GLint prevTex = 0;
-            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-
-            GLint prevPbo = 0;
-            GLint prevSkipPx = 0, prevSkipRows = 0, prevRowLen = 0;
-            if (g_is_gles3) {
-                glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevPbo);
-                if (prevPbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-                glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPx);
-                glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
-                glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLen);
-                if (prevSkipPx != 0) glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-                if (prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-                glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)uploadRowLength);
-            }
-
-            glBindTexture(GL_TEXTURE_2D, g_sw_tex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, isXrgb ? 4 : 2);
-            const bool sameAlloc = (g_sw_tex_w == (int)width && g_sw_tex_h == (int)height && g_sw_tex_fmt == fmtId);
-            if (sameAlloc) {
-                if (isXrgb) {
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, uploadPtr);
-                } else {
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, uploadPtr);
-                }
-            } else {
-                if (isXrgb) {
-                    glTexImage2D(GL_TEXTURE_2D, 0, g_is_gles3 ? GL_RGBA8 : GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadPtr);
-                } else {
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, uploadPtr);
-                }
-                g_sw_tex_w = (int)width;
-                g_sw_tex_h = (int)height;
-                g_sw_tex_fmt = fmtId;
-            }
-
-            if (g_is_gles3) {
-                glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLen);
-                if (prevSkipPx != 0) glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPx);
-                if (prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
-                if (prevPbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prevPbo);
-            }
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
-            glActiveTexture((GLenum)prevActiveTex);
-
-            draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true, isXrgb);
+            return;
         }
+
+        // Software / readback framebuffer upload path
+        const bool isXrgb = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888);
+        const bool is1555 = (g_pixel_format == RETRO_PIXEL_FORMAT_0RGB1555);
+        const size_t bpp = isXrgb ? 4 : 2;
+        const int fmtId = isXrgb ? 1 : 0;
+        const size_t rowBytes = static_cast<size_t>(width) * bpp;
+        const size_t srcPitch = (pitch >= rowBytes) ? pitch : rowBytes;
+
+        const void *uploadPtr = data;
+        size_t uploadRowLength = 0;
+
+        if (is1555) {
+            const size_t totalPx = static_cast<size_t>(width) * static_cast<size_t>(height);
+            if (g_sw_conv_buf.size() < totalPx) g_sw_conv_buf.resize(totalPx);
+            const auto *srcBytes = static_cast<const uint8_t*>(data);
+            for (unsigned y = 0; y < height; ++y) {
+                const auto *src = reinterpret_cast<const uint16_t*>(srcBytes + static_cast<size_t>(y) * srcPitch);
+                uint16_t *dst = g_sw_conv_buf.data() + static_cast<size_t>(y) * width;
+                for (unsigned x = 0; x < width; ++x) {
+                    uint16_t p = src[x];
+                    uint16_t r5 = (p >> 10) & 0x1Fu;
+                    uint16_t g5 = (p >> 5) & 0x1Fu;
+                    uint16_t b5 = p & 0x1Fu;
+                    dst[x] = static_cast<uint16_t>((r5 << 11) | (g5 << 6) | ((g5 >> 4) << 5) | b5);
+                }
+            }
+            uploadPtr = g_sw_conv_buf.data();
+            uploadRowLength = 0;
+        } else if (g_is_gles3 && srcPitch > rowBytes && (srcPitch % bpp == 0)) {
+            uploadRowLength = srcPitch / bpp;
+        } else if (srcPitch > rowBytes) {
+            // Safe row pack when on GLES2 OR when pitch is not a multiple of bpp
+            const size_t totalBytes = rowBytes * static_cast<size_t>(height);
+            if (g_sw_row_buf.size() < totalBytes) g_sw_row_buf.resize(totalBytes);
+            const auto *srcBytes = static_cast<const uint8_t*>(data);
+            for (unsigned y = 0; y < height; ++y) {
+                std::memcpy(g_sw_row_buf.data() + static_cast<size_t>(y) * rowBytes,
+                            srcBytes + static_cast<size_t>(y) * srcPitch, rowBytes);
+            }
+            uploadPtr = g_sw_row_buf.data();
+            uploadRowLength = 0;
+        }
+
+        GLint prevActiveTex = GL_TEXTURE0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glActiveTexture(GL_TEXTURE0);
+        GLint prevTex = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        GLint prevAlign = 4;
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign);
+
+        GLint prevPbo = 0, prevSkipPx = 0, prevSkipRows = 0, prevRowLen = 0;
+        if (g_is_gles3) {
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevPbo);
+            if (prevPbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPx);
+            glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
+            glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLen);
+            if (prevSkipPx != 0) glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            if (prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(uploadRowLength));
+        }
+
+        glBindTexture(GL_TEXTURE_2D, g_sw_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, isXrgb ? 4 : 2);
+        const bool sameAlloc = (g_sw_tex_w == static_cast<int>(width) &&
+                                g_sw_tex_h == static_cast<int>(height) &&
+                                g_sw_tex_fmt == fmtId);
+        if (sameAlloc) {
+            if (isXrgb) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, uploadPtr);
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, uploadPtr);
+            }
+        } else {
+            const GLint filter = g_linear_filter.load(std::memory_order_relaxed) ? GL_LINEAR : GL_NEAREST;
+            if (isXrgb) {
+                glTexImage2D(GL_TEXTURE_2D, 0, g_is_gles3 ? GL_RGBA8 : GL_RGBA, width, height, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, uploadPtr);
+            } else {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0,
+                             GL_RGB, GL_UNSIGNED_SHORT_5_6_5, uploadPtr);
+            }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            g_sw_tex_w = static_cast<int>(width);
+            g_sw_tex_h = static_cast<int>(height);
+            g_sw_tex_fmt = fmtId;
+        }
+
+        if (g_is_gles3) {
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLen);
+            if (prevSkipPx != 0) glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPx);
+            if (prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
+            if (prevPbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevPbo));
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+        glActiveTexture(static_cast<GLenum>(prevActiveTex));
+
+        draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true, isXrgb);
     }
 
     void audio_sample_cb(int16_t left, int16_t right) {
@@ -1053,6 +1280,9 @@ namespace {
     int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
         if (port != 0) return 0;
         if (device == RETRO_DEVICE_JOYPAD) {
+            if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
+                return static_cast<int16_t>(g_buttons.load(std::memory_order_relaxed) & 0xFFFFu);
+            }
             return (g_buttons.load(std::memory_order_relaxed) & (1u << id)) ? 1 : 0;
         }
         if (device == RETRO_DEVICE_ANALOG) {
@@ -1082,6 +1312,8 @@ namespace {
     void shutdown_locked() {
         g_game_loaded = false;
         g_paused = false;
+        g_pacer_initialized = false;
+        g_fbo_resize_req = false;
         close_audio();
         if (g_hw_render.context_destroy && eglGetCurrentContext() != EGL_NO_CONTEXT) {
             g_hw_render.context_destroy();
@@ -1095,6 +1327,8 @@ namespace {
         }
         reset_core_symbols();
         g_allowed_values.clear();
+        g_vars.clear();
+        g_requested_vars.clear();
         std::vector<uint16_t>().swap(g_sw_conv_buf);
         std::vector<uint8_t>().swap(g_sw_row_buf);
         g_hw_render = {};
@@ -1104,6 +1338,8 @@ namespace {
         g_analog_rx = 0;
         g_analog_ry = 0;
         g_last_swap_rb = false;
+        g_core_aspect = 0.0f;
+        g_core_fps = 59.94;
     }
 }
 
@@ -1121,11 +1357,17 @@ RETRO_JNI(void, configure)(
     g_save_dir = jstring_to_std(env, saveDir);
     g_aspect_mode = aspectMode;
     g_linear_filter = linearFilter;
+    g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
     g_last_error.clear();
+    g_requested_vars.clear();
     g_vars.clear();
     g_allowed_values.clear();
     g_vars_updated = false;
     g_paused = false;
+    g_pacer_initialized = false;
+    g_fbo_resize_req = false;
+    g_core_aspect = 0.0f;
+    g_core_fps = 59.94;
     g_buttons = 0;
     g_analog_lx = 0;
     g_analog_ly = 0;
@@ -1134,11 +1376,12 @@ RETRO_JNI(void, configure)(
     g_sw_tex_w = 0;
     g_sw_tex_h = 0;
     g_sw_tex_fmt = -1;
+    g_has_valid_frame = false;
 }
 
 RETRO_JNI(void, setMaxFboSize)(JNIEnv*, jobject, jint width, jint height) {
-    int safeW = (width < 640) ? 640 : (width > 1920 ? 1920 : width);
-    int safeH = (height < 448) ? 448 : (height > 1536 ? 1536 : height);
+    const int safeW = std::clamp(static_cast<int>(width), 640, 2560);
+    const int safeH = std::clamp(static_cast<int>(height), 512, 2048);
     g_fbo_max_w = safeW;
     g_fbo_max_h = safeH;
 }
@@ -1153,10 +1396,12 @@ RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
     std::string k = jstring_to_std(env, key);
     std::string v = jstring_to_std(env, value);
     if (!k.empty()) {
-        g_vars[k] = v;
+        g_requested_vars[k] = v;
         auto it = g_allowed_values.find(k);
         if (it != g_allowed_values.end()) {
-            resolve_variable_against_allowed(k, it->second);
+            resolve_variable(k, it->second, "");
+        } else {
+            g_vars[k] = v;
         }
         g_vars_updated = true;
     }
@@ -1169,6 +1414,19 @@ RETRO_JNI(jstring, getLastError)(JNIEnv *env, jobject) {
 
 RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
+
+    // Handle EGL context loss cleanly without re-dlopening the core or losing progress
+    if (g_game_loaded.load() && g_core_handle != nullptr) {
+        LOGI("EGL surface recreated for active PS2 session; rebuilding GL resources");
+        if (!setup_gl_resources()) return JNI_FALSE;
+        if (g_hw_render.context_reset) {
+            glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+            g_hw_render.context_reset();
+        }
+        g_pacer_initialized = false;
+        return JNI_TRUE;
+    }
+
     if (g_core_path.empty() || g_game_path.empty()) {
         g_last_error = "Path core PS2 atau file game kosong.";
         return JNI_FALSE;
@@ -1235,16 +1493,29 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
     if (p_retro_get_system_av_info) {
         struct retro_system_av_info av = {};
         p_retro_get_system_av_info(&av);
-        if (av.timing.sample_rate > 8000.0) sampleRate = av.timing.sample_rate;
-        LOGI("PS2 AV info: %ux%u @ %.2f FPS, audio %.1f Hz",
+        if (av.timing.sample_rate >= 16000.0 && av.timing.sample_rate <= 96000.0) {
+            sampleRate = av.timing.sample_rate;
+        }
+        apply_av_info(&av, false);
+        LOGI("PS2 AV info: base=%ux%u max=%ux%u aspect=%.3f @ %.2f FPS, audio=%.1f Hz",
              av.geometry.base_width, av.geometry.base_height,
-             av.timing.fps, sampleRate);
+             av.geometry.max_width, av.geometry.max_height,
+             av.geometry.aspect_ratio, av.timing.fps, sampleRate);
     }
+
+    // Guarantee FBO covers the core's reported max_width x max_height before context_reset()
+    if (g_fbo_resize_req.exchange(false, std::memory_order_acq_rel)) {
+        ensure_fbo_size(g_fbo_req_w.load(std::memory_order_relaxed),
+                        g_fbo_req_h.load(std::memory_order_relaxed));
+    }
+
     init_audio(sampleRate);
 
     if (g_hw_render.context_reset) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
         g_hw_render.context_reset();
     }
+    g_pacer_initialized = false;
     g_game_loaded = true;
     return JNI_TRUE;
 }
@@ -1254,25 +1525,60 @@ RETRO_JNI(void, onSurfaceChanged)(JNIEnv*, jobject, jint w, jint h) {
     g_screen_h.store(h, std::memory_order_relaxed);
 }
 
-RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
+// Returns JNI_TRUE when a real PS2 frame was emulated; JNI_FALSE when paced/skipped (e.g. 90/120 Hz screen)
+RETRO_JNI(jboolean, onDrawFrame)(JNIEnv*, jobject) {
     if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
-        return;
+        return JNI_FALSE;
     }
     std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
+    if (!lock.owns_lock()) return JNI_FALSE;
     if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
-        return;
+        return JNI_FALSE;
     }
+
+    // Exact monotonic frame pacer locked to PS2 timing (59.94 NTSC / 50.00 PAL)
+    // Prevents 90/120/144 Hz Android screens from running PS2 at 2x speed and destroying audio!
+    using clock = std::chrono::steady_clock;
+    const double fps = std::clamp(g_core_fps.load(std::memory_order_relaxed), 24.0, 60.0);
+    const auto framePeriod = std::chrono::duration_cast<clock::duration>(
+        std::chrono::duration<double>(1.0 / fps));
+    const auto now = clock::now();
+
+    if (!g_pacer_initialized) {
+        g_next_frame_time = now + framePeriod;
+        g_pacer_initialized = true;
+    } else if (now + std::chrono::milliseconds(1) < g_next_frame_time) {
+        // Early display refresh (e.g. 120 Hz): re-present cached frame with zero emulation cost
+        if (g_has_valid_frame && g_cached_tex != 0) {
+            draw_textured_quad(g_cached_tex, g_last_u_max, g_last_v_max, g_last_flip, g_last_swap_rb);
+        }
+        return JNI_FALSE;
+    } else {
+        g_next_frame_time += framePeriod;
+        // If we fell behind by more than 2 frames, resync deadline instead of spiralling at turbo speed
+        if (now > g_next_frame_time + framePeriod * 2) {
+            g_next_frame_time = now + framePeriod;
+        }
+    }
+
     if (g_audio_reopen_req.exchange(false, std::memory_order_acq_rel)) {
         init_audio(g_audio_sample_rate.load(std::memory_order_relaxed));
     }
+
+    if (g_fbo_resize_req.exchange(false, std::memory_order_acq_rel)) {
+        ensure_fbo_size(g_fbo_req_w.load(std::memory_order_relaxed),
+                        g_fbo_req_h.load(std::memory_order_relaxed));
+    }
+
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     p_retro_run();
+    return JNI_TRUE;
 }
 
 RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
     g_paused.store(paused, std::memory_order_relaxed);
     if (!paused) {
+        g_pacer_initialized = false;
         g_audio_primed.store(false, std::memory_order_release);
     }
 }
@@ -1280,6 +1586,7 @@ RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
 RETRO_JNI(void, resetGame)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_game_loaded.load() && p_retro_reset) {
+        g_pacer_initialized = false;
         ring_reset();
         p_retro_reset();
     }
@@ -1295,7 +1602,7 @@ RETRO_JNI(jboolean, saveState)(JNIEnv *env, jobject, jstring statePath) {
     std::string path = jstring_to_std(env, statePath);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return JNI_FALSE;
-    out.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)sz);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(sz));
     return out.good() ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1308,10 +1615,11 @@ RETRO_JNI(jboolean, loadState)(JNIEnv *env, jobject, jstring statePath) {
     std::streamsize sz = in.tellg();
     if (sz <= 0) return JNI_FALSE;
     in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf((size_t)sz);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) return JNI_FALSE;
+    g_pacer_initialized = false;
     ring_reset();
-    return p_retro_unserialize(buf.data(), (size_t)sz) ? JNI_TRUE : JNI_FALSE;
+    return p_retro_unserialize(buf.data(), static_cast<size_t>(sz)) ? JNI_TRUE : JNI_FALSE;
 }
 
 RETRO_JNI(void, setButton)(JNIEnv*, jobject, jint id, jboolean pressed) {
@@ -1323,13 +1631,13 @@ RETRO_JNI(void, setButton)(JNIEnv*, jobject, jint id, jboolean pressed) {
 }
 
 RETRO_JNI(void, setAnalog)(JNIEnv*, jobject, jint x, jint y) {
-    g_analog_lx.store((int16_t)x, std::memory_order_relaxed);
-    g_analog_ly.store((int16_t)y, std::memory_order_relaxed);
+    g_analog_lx.store(static_cast<int16_t>(x), std::memory_order_relaxed);
+    g_analog_ly.store(static_cast<int16_t>(y), std::memory_order_relaxed);
 }
 
 RETRO_JNI(void, setRightAnalog)(JNIEnv*, jobject, jint x, jint y) {
-    g_analog_rx.store((int16_t)x, std::memory_order_relaxed);
-    g_analog_ry.store((int16_t)y, std::memory_order_relaxed);
+    g_analog_rx.store(static_cast<int16_t>(x), std::memory_order_relaxed);
+    g_analog_ry.store(static_cast<int16_t>(y), std::memory_order_relaxed);
 }
 
 RETRO_JNI(void, shutdown)(JNIEnv*, jobject) {
