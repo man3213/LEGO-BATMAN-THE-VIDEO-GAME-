@@ -94,7 +94,8 @@ data class EngineStatus(
     val glesVersion: String,
     val supportedAbis: String,
     val coreSizeMb: Float,
-    val bridgeError: String? = null
+    val bridgeError: String? = null,
+    val usesHleFallback: Boolean = false
 ) {
     val isPlayable: Boolean get() = bridgeLoaded && corePresent
 }
@@ -127,14 +128,12 @@ class LauncherRepository(private val context: Context) {
         val SUPPORTED_GAME_EXTS = setOf("iso", "chd", "bin", "img", "gz", "cso", "zso")
         private val CORE_PRIORITY_WITH_BIOS = listOf(
             "libpcee2_libretro.so",
-            "liblrps2_libretro.so",
             "libpcsx2_libretro.so",
             "libplay_libretro.so"
         )
         private val CORE_PRIORITY_NO_BIOS = listOf(
             "libplay_libretro.so",
             "libpcee2_libretro.so",
-            "liblrps2_libretro.so",
             "libpcsx2_libretro.so"
         )
     }
@@ -470,16 +469,19 @@ class LauncherRepository(private val context: Context) {
         val am = context.getSystemService(ActivityManager::class.java)
         val glesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
+        val coreName = coreFile?.name ?: "libpcee2_libretro.so / libplay_libretro.so"
+        val isHleFallback = coreFile?.name == "libplay_libretro.so"
         return EngineStatus(
             bridgeLoaded = LibretroNative.isBridgeAvailable,
             corePresent = coreFile != null,
             assetsReady = assetsReady,
             biosReady = hasBios,
-            coreFileName = coreFile?.name ?: "libpcee2_libretro.so / libplay_libretro.so",
+            coreFileName = coreName,
             glesVersion = glesVer,
             supportedAbis = abis,
             coreSizeMb = if (coreFile != null) coreFile.length() / (1024f * 1024f) else 0f,
-            bridgeError = LibretroNative.loadError
+            bridgeError = LibretroNative.loadError,
+            usesHleFallback = isHleFallback
         )
     }
 
@@ -620,12 +622,102 @@ class LauncherRepository(private val context: Context) {
     fun ensurePs2SystemAssets(): Boolean {
         val destRoot = File(getSystemDir(), "pcsx2")
         File(destRoot, "bios").mkdirs()
+        File(destRoot, "inis").mkdirs()
+        File(destRoot, "memcards").mkdirs()
         val resourcesDir = File(destRoot, "resources")
         if (resourcesDir.exists() && resourcesDir.listFiles()?.isNotEmpty() == true) return true
         return try {
             val topEntries = context.assets.list("system/pcsx2") ?: return false
             if (topEntries.isEmpty()) return false
             copyAssetFolder("system/pcsx2", destRoot)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Writes an optimized ARM64 baseline PCSX2.ini consumed by PCEE2 (system/pcsx2/inis/PCSX2.ini).
+     * Enables MTVU multi-threading, accurate blending (eliminates black alpha boxes on HUD/glows),
+     * AutoFlush sprites, and safe OpenGL ES 3.2 rendering without overwriting BIOS/memcard data.
+     */
+    fun writePs2IniConfig(
+        upscaleMultiplier: Int,
+        aspectMode: Int,
+        linearFilter: Boolean,
+        hwTransform: Boolean,
+        disableSlowEffects: Boolean,
+        isLowTier: Boolean,
+        frameskip: String,
+        biosFileName: String
+    ): Boolean {
+        return try {
+            val iniDir = File(getSystemDir(), "pcsx2/inis").apply { mkdirs() }
+            val iniFile = File(iniDir, "PCSX2.ini")
+            val rendererId = if (hwTransform) 12 else 13 // 12 = OpenGL / GLES 3.2, 13 = Software
+            val blendLevel = if (isLowTier && disableSlowEffects) 1 else 2 // 1=Basic, 2=Medium (fixes black alpha boxes)
+            val cycleRate = if (isLowTier && disableSlowEffects) -1 else 0
+            val cycleSkip = if (frameskip == "2") 1 else 0
+            val texFilter = if (linearFilter) 1 else 0 // 1 = Bilinear PS2 (avoids sprite seams)
+            val aspectStr = when (aspectMode) {
+                1 -> "4:3"
+                2 -> "Stretch"
+                else -> "16:9"
+            }
+            val biosLine = if (biosFileName.isNotBlank()) "Bios = $biosFileName\n" else ""
+            val content = buildString {
+                appendLine("[EmuCore]")
+                appendLine("EnableFastBoot = true")
+                appendLine("EnablePatches = true")
+                appendLine("EnableWideScreenPatches = ${aspectMode == 0}")
+                appendLine("EnableCheats = false")
+                appendLine("EnableThreadPinning = false")
+                appendLine()
+                appendLine("[EmuCore/CPU/Recompiler]")
+                appendLine("EnableEE = true")
+                appendLine("EnableIOP = true")
+                appendLine("EnableVU0 = true")
+                appendLine("EnableVU1 = true")
+                appendLine("EnableFastmem = true")
+                appendLine("PauseOnTLBMiss = false")
+                appendLine()
+                appendLine("[EmuCore/Speedhacks]")
+                appendLine("EECycleRate = $cycleRate")
+                appendLine("EECycleSkip = $cycleSkip")
+                appendLine("fastCDVD = true")
+                appendLine("IntcStat = true")
+                appendLine("WaitLoop = true")
+                appendLine("vuFlagHack = true")
+                appendLine("vuThread = true")
+                appendLine()
+                appendLine("[EmuCore/GS]")
+                appendLine("Renderer = $rendererId")
+                appendLine("upscale_multiplier = ${upscaleMultiplier.coerceIn(1, 3)}")
+                appendLine("AspectRatio = $aspectStr")
+                appendLine("accurate_blending_unit = $blendLevel")
+                appendLine("accurate_date = 1")
+                appendLine("filter = $texFilter")
+                appendLine("mipmap = 1")
+                appendLine("trilinear_filtering = 0")
+                appendLine("anisotropy = 0")
+                appendLine("fxaa = false")
+                appendLine("linear_present_mode = 1")
+                appendLine("pcrtc_antiblur = true")
+                appendLine("deinterlace_mode = 0")
+                appendLine("disable_interlace_offset = true")
+                appendLine("UserHacks = true")
+                appendLine("UserHacks_AutoFlush = 1")
+                appendLine("UserHacks_round_sprite_offset = 1")
+                appendLine("UserHacks_HalfPixelOffset = 0")
+                appendLine("UserHacks_Disable_Depth_Support = false")
+                appendLine("UserHacks_CPU_FB_Conversion = false")
+                appendLine("UserHacks_DisablePartialInvalidation = false")
+                appendLine("HWDownloadMode = 0")
+                appendLine()
+                appendLine("[Filenames]")
+                append(biosLine)
+            }
+            iniFile.writeText(content)
             true
         } catch (_: Exception) {
             false

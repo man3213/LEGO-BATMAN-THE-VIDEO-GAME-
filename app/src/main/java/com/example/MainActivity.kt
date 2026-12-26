@@ -91,7 +91,7 @@ import com.example.ui.theme.GothamNavy
 import com.example.ui.theme.GothamSurface
 import com.example.ui.theme.GothamTextMuted
 import com.example.ui.theme.GothamTextSecondary
-import com.example.ui.theme.LegoBatmanPspTheme
+import com.example.ui.theme.LegoBatmanPs2Theme
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         setContent {
-            LegoBatmanPspTheme {
+            LegoBatmanPs2Theme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val settings by viewModel.settings.collectAsStateWithLifecycle()
                 val padState by livePadState.collectAsStateWithLifecycle()

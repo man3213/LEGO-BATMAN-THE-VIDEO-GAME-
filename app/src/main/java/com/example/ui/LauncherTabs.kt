@@ -1199,13 +1199,13 @@ fun GamepadTab(
                     "Tombol Home / Mode" to "Buka Menu Emulator"
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    mappings.forEach { (hw, psp) ->
+                    mappings.forEach { (hw, ps2Action) ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(hw, style = MaterialTheme.typography.bodySmall, color = GothamGold)
-                            Text(psp, style = MaterialTheme.typography.bodySmall, color = GothamTextSecondary)
+                            Text(ps2Action, style = MaterialTheme.typography.bodySmall, color = GothamTextSecondary)
                         }
                     }
                 }

@@ -188,15 +188,19 @@ fun EngineStatusBanner(status: EngineStatus) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = if (isReady) {
-                        "Bridge native & ${status.coreFileName} (%.1f MB) aktif • GLES %s • Audio 48kHz Low-Latency".format(
-                            status.coreSizeMb,
-                            status.glesVersion
-                        )
+                        if (status.usesHleFallback && !status.biosReady) {
+                            "Mode cadangan ${status.coreFileName} aktif (tanpa BIOS) — LEGO Batman lebih akurat & cepat di PCEE2 setelah impor BIOS PS2 (.bin 4 MB)."
+                        } else {
+                            "Bridge native & ${status.coreFileName} (%.1f MB) aktif • GLES %s • Audio 48kHz Low-Latency".format(
+                                status.coreSizeMb,
+                                status.glesVersion
+                            )
+                        }
                     } else {
                         "UI landscape, impor LEGO Batman PS2, BIOS PS2, grafik, driver & gamepad aktif. Push repo ke GitHub agar Actions merakit core PS2 ARM64 (PCEE2 / Play!) ke APK."
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = GothamTextSecondary
+                    color = if (isReady && status.usesHleFallback && !status.biosReady) StatusWarning else GothamTextSecondary
                 )
                 Spacer(Modifier.height(8.dp))
                 FlowRow(

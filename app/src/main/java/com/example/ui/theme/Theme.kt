@@ -28,7 +28,7 @@ private val GothamColorScheme = darkColorScheme(
 )
 
 @Composable
-fun LegoBatmanPspTheme(
+fun LegoBatmanPs2Theme(
     content: @Composable () -> Unit
 ) {
     MaterialTheme(

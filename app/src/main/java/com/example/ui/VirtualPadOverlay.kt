@@ -8,10 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -51,23 +49,23 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.nativebridge.LibretroNative
-import com.example.ui.theme.PspCircle
-import com.example.ui.theme.PspCross
-import com.example.ui.theme.PspSquare
-import com.example.ui.theme.PspTriangle
+import com.example.ui.theme.Ds2Circle
+import com.example.ui.theme.Ds2Cross
+import com.example.ui.theme.Ds2Square
+import com.example.ui.theme.Ds2Triangle
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-// Authentic PPSSPP Android frosted-glass translucent styling
-private val PpssppFillIdle = Color(0x22FFFFFF)
-private val PpssppFillPressed = Color(0x78FFFFFF)
-private val PpssppStrokeIdle = Color(0x88FFFFFF)
-private val PpssppStrokePressed = Color(0xEEFFFFFF)
-private val PpssppGlyphIdle = Color(0xDDFFFFFF)
-private val PpssppGlyphPressed = Color(0xFF0E1420)
+// Translucent DualShock 2 (PS2) frosted-glass virtual controller styling
+private val Ds2FillIdle = Color(0x22FFFFFF)
+private val Ds2FillPressed = Color(0x78FFFFFF)
+private val Ds2StrokeIdle = Color(0x88FFFFFF)
+private val Ds2StrokePressed = Color(0xEEFFFFFF)
+private val Ds2GlyphIdle = Color(0xDDFFFFFF)
+private val Ds2GlyphPressed = Color(0xFF0E1420)
 
 @Composable
 fun VirtualPadOverlay(
@@ -82,80 +80,80 @@ fun VirtualPadOverlay(
     val clampedScale = scale.coerceIn(0.75f, 1.25f)
 
     val faceSize = (54f * clampedScale).coerceAtLeast(48f).dp
-    val dpadTotalSize = (146f * clampedScale).coerceAtLeast(124f).dp
-    val analogSize = (104f * clampedScale).coerceAtLeast(86f).dp
-    val shoulderWidth = (92f * clampedScale).coerceAtLeast(72f).dp
-    val sideInset = 34.dp
-    val bottomInset = 18.dp
+    val dpadTotalSize = (144f * clampedScale).coerceAtLeast(122f).dp
+    val analogSize = (102f * clampedScale).coerceAtLeast(86f).dp
+    val shoulderWidth = (82f * clampedScale).coerceAtLeast(66f).dp
+    val sideInset = 18.dp
+    val bottomInset = 14.dp
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = sideInset, vertical = 10.dp)
+            .padding(horizontal = sideInset, vertical = 4.dp)
             .alpha(clampedOpacity)
     ) {
-        // Top-left: curved L1/L2 triggers + compact frosted SELECT pill
+        // Top-left: compact L1/L2 triggers + SELECT pill tucked cleanly clear of HUD portraits
         Row(
             modifier = Modifier.align(Alignment.TopStart),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PpssppShoulderButton(
+            Ds2ShoulderButton(
                 label = "L1",
                 id = LibretroNative.BTN_L,
-                width = (shoulderWidth * 0.78f).coerceAtLeast(58.dp),
+                width = (shoulderWidth * 0.76f).coerceAtLeast(52.dp),
                 isLeft = true,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_l")
             )
-            PpssppShoulderButton(
+            Ds2ShoulderButton(
                 label = "L2",
                 id = LibretroNative.BTN_L2,
-                width = (shoulderWidth * 0.68f).coerceAtLeast(52.dp),
+                width = (shoulderWidth * 0.66f).coerceAtLeast(48.dp),
                 isLeft = true,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_l2")
             )
-            PpssppPillButton(
+            Ds2PillButton(
                 label = "SELECT",
                 id = LibretroNative.BTN_SELECT,
-                width = 64.dp,
+                width = 58.dp,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_select")
             )
         }
 
-        // Top-right: compact frosted START pill + curved R2/R1 triggers
+        // Top-right: compact START pill + R2/R1 triggers tucked cleanly clear of HUD portraits
         Row(
             modifier = Modifier.align(Alignment.TopEnd),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PpssppPillButton(
+            Ds2PillButton(
                 label = "START",
                 id = LibretroNative.BTN_START,
-                width = 64.dp,
+                width = 58.dp,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_start")
             )
-            PpssppShoulderButton(
+            Ds2ShoulderButton(
                 label = "R2",
                 id = LibretroNative.BTN_R2,
-                width = (shoulderWidth * 0.68f).coerceAtLeast(52.dp),
+                width = (shoulderWidth * 0.66f).coerceAtLeast(48.dp),
                 isLeft = false,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_r2")
             )
-            PpssppShoulderButton(
+            Ds2ShoulderButton(
                 label = "R1",
                 id = LibretroNative.BTN_R,
-                width = (shoulderWidth * 0.78f).coerceAtLeast(58.dp),
+                width = (shoulderWidth * 0.76f).coerceAtLeast(52.dp),
                 isLeft = false,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
@@ -163,7 +161,7 @@ fun VirtualPadOverlay(
             )
         }
 
-        // Bottom-left (inset inward): Unified 8-way PPSSPP Cross D-Pad + frosted Analog Stick
+        // Bottom-left: 8-way DualShock 2 Cross D-Pad + Left Analog Stick
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -171,64 +169,64 @@ fun VirtualPadOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            PpssppCrossDpad(
+            Ds2CrossDpad(
                 size = dpadTotalSize,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier.testTag("vpad_dpad")
             )
-            PpssppAnalogStick(
+            Ds2AnalogStick(
                 size = analogSize,
                 onAnalog = onAnalog,
                 modifier = Modifier.testTag("vpad_analog")
             )
         }
 
-        // Bottom-right (inset inward): Authentic PPSSPP translucent circle face diamond
+        // Bottom-right: DualShock 2 face button diamond (Triangle / Square / Circle / Cross)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(bottom = bottomInset + 6.dp, end = 4.dp)
                 .size(faceSize * 2.95f)
         ) {
-            PpssppFaceButton(
+            Ds2FaceButton(
                 label = "△",
                 id = LibretroNative.BTN_TRIANGLE,
                 size = faceSize,
-                tint = PspTriangle,
+                tint = Ds2Triangle,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .testTag("vpad_triangle")
             )
-            PpssppFaceButton(
+            Ds2FaceButton(
                 label = "□",
                 id = LibretroNative.BTN_SQUARE,
                 size = faceSize,
-                tint = PspSquare,
+                tint = Ds2Square,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .testTag("vpad_square")
             )
-            PpssppFaceButton(
+            Ds2FaceButton(
                 label = "○",
                 id = LibretroNative.BTN_CIRCLE,
                 size = faceSize,
-                tint = PspCircle,
+                tint = Ds2Circle,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .testTag("vpad_circle")
             )
-            PpssppFaceButton(
+            Ds2FaceButton(
                 label = "✕",
                 id = LibretroNative.BTN_CROSS,
                 size = faceSize,
-                tint = PspCross,
+                tint = Ds2Cross,
                 hapticEnabled = hapticEnabled,
                 onButton = onButton,
                 modifier = Modifier
@@ -241,7 +239,7 @@ fun VirtualPadOverlay(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun PpssppShoulderButton(
+private fun Ds2ShoulderButton(
     label: String,
     id: Int,
     width: Dp,
@@ -254,74 +252,12 @@ private fun PpssppShoulderButton(
     var activePointerId by remember { mutableIntStateOf(MotionEvent.INVALID_POINTER_ID) }
     val haptics = LocalHapticFeedback.current
     val shape = if (isLeft) {
-        RoundedCornerShape(topStart = 20.dp, topEnd = 10.dp, bottomStart = 8.dp, bottomEnd = 18.dp)
+        RoundedCornerShape(topStart = 18.dp, topEnd = 9.dp, bottomStart = 7.dp, bottomEnd = 16.dp)
     } else {
-        RoundedCornerShape(topStart = 10.dp, topEnd = 20.dp, bottomStart = 18.dp, bottomEnd = 8.dp)
+        RoundedCornerShape(topStart = 9.dp, topEnd = 18.dp, bottomStart = 16.dp, bottomEnd = 7.dp)
     }
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(width, 48.dp)
-            .clip(shape)
-            .background(if (pressed) PpssppFillPressed else PpssppFillIdle)
-            .border(
-                width = if (pressed) 2.dp else 1.5.dp,
-                color = if (pressed) PpssppStrokePressed else PpssppStrokeIdle,
-                shape = shape
-            )
-            .pointerInteropFilter { event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                        if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
-                            activePointerId = event.getPointerId(event.actionIndex)
-                            pressed = true
-                            onButton(id, true)
-                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                        if (event.getPointerId(event.actionIndex) == activePointerId) {
-                            activePointerId = MotionEvent.INVALID_POINTER_ID
-                            pressed = false
-                            onButton(id, false)
-                        }
-                    }
-                    MotionEvent.ACTION_CANCEL -> {
-                        if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
-                            activePointerId = MotionEvent.INVALID_POINTER_ID
-                            pressed = false
-                            onButton(id, false)
-                        }
-                    }
-                }
-                true
-            }
-    ) {
-        Text(
-            text = label,
-            color = if (pressed) PpssppGlyphPressed else PpssppGlyphIdle,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold
-        )
-    }
-}
-
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-private fun PpssppPillButton(
-    label: String,
-    id: Int,
-    width: Dp,
-    hapticEnabled: Boolean,
-    onButton: (Int, Boolean) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var pressed by remember { mutableStateOf(false) }
-    var activePointerId by remember { mutableIntStateOf(MotionEvent.INVALID_POINTER_ID) }
-    val haptics = LocalHapticFeedback.current
-
-    // Outer 48.dp touch target wraps sleek PPSSPP capsule visual
+    // Reserve full 48.dp touch target vertically while rendering a sleek compact trigger
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -357,21 +293,20 @@ private fun PpssppPillButton(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(width, 30.dp)
-                .clip(RoundedCornerShape(50))
-                .background(if (pressed) PpssppFillPressed else PpssppFillIdle)
+                .size(width, 36.dp)
+                .clip(shape)
+                .background(if (pressed) Ds2FillPressed else Ds2FillIdle)
                 .border(
-                    width = if (pressed) 1.8.dp else 1.25.dp,
-                    color = if (pressed) PpssppStrokePressed else PpssppStrokeIdle,
-                    shape = RoundedCornerShape(50)
+                    width = if (pressed) 2.dp else 1.4.dp,
+                    color = if (pressed) Ds2StrokePressed else Ds2StrokeIdle,
+                    shape = shape
                 )
         ) {
             Text(
                 text = label,
-                color = if (pressed) PpssppGlyphPressed else PpssppGlyphIdle,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.6.sp
+                color = if (pressed) Ds2GlyphPressed else Ds2GlyphIdle,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
             )
         }
     }
@@ -379,7 +314,76 @@ private fun PpssppPillButton(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun PpssppFaceButton(
+private fun Ds2PillButton(
+    label: String,
+    id: Int,
+    width: Dp,
+    hapticEnabled: Boolean,
+    onButton: (Int, Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var pressed by remember { mutableStateOf(false) }
+    var activePointerId by remember { mutableIntStateOf(MotionEvent.INVALID_POINTER_ID) }
+    val haptics = LocalHapticFeedback.current
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(width, 48.dp)
+            .pointerInteropFilter { event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                            activePointerId = event.getPointerId(event.actionIndex)
+                            pressed = true
+                            onButton(id, true)
+                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                        if (event.getPointerId(event.actionIndex) == activePointerId) {
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
+                            pressed = false
+                            onButton(id, false)
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
+                            pressed = false
+                            onButton(id, false)
+                        }
+                    }
+                }
+                true
+            }
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(width, 28.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (pressed) Ds2FillPressed else Ds2FillIdle)
+                .border(
+                    width = if (pressed) 1.8.dp else 1.25.dp,
+                    color = if (pressed) Ds2StrokePressed else Ds2StrokeIdle,
+                    shape = RoundedCornerShape(50)
+                )
+        ) {
+            Text(
+                text = label,
+                color = if (pressed) Ds2GlyphPressed else Ds2GlyphIdle,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.5.sp
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Ds2FaceButton(
     label: String,
     id: Int,
     size: Dp,
@@ -397,10 +401,10 @@ private fun PpssppFaceButton(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(if (pressed) tint.copy(alpha = 0.68f) else PpssppFillIdle)
+            .background(if (pressed) tint.copy(alpha = 0.68f) else Ds2FillIdle)
             .border(
                 width = if (pressed) 2.2.dp else 1.6.dp,
-                color = if (pressed) PpssppStrokePressed else PpssppStrokeIdle,
+                color = if (pressed) Ds2StrokePressed else Ds2StrokeIdle,
                 shape = CircleShape
             )
             .pointerInteropFilter { event ->
@@ -433,7 +437,7 @@ private fun PpssppFaceButton(
     ) {
         Text(
             text = label,
-            color = if (pressed) PpssppStrokePressed else tint.copy(alpha = 0.92f),
+            color = if (pressed) Ds2StrokePressed else tint.copy(alpha = 0.92f),
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold
         )
@@ -441,13 +445,11 @@ private fun PpssppFaceButton(
 }
 
 /**
- * Unified 8-way PPSSPP-style translucent directional pad.
- * Supports smooth thumb sliding between cardinal and diagonal directions with 0 recompositions
- * during inactive moves.
+ * Unified 8-way DualShock 2 directional pad with smooth diagonal sliding.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun PpssppCrossDpad(
+private fun Ds2CrossDpad(
     size: Dp,
     hapticEnabled: Boolean,
     onButton: (Int, Boolean) -> Unit,
@@ -495,7 +497,6 @@ private fun PpssppCrossDpad(
             applyState(false, false, false, false)
             return
         }
-        // 8-way sector mapping matching authentic PPSSPP cross pad feel
         val angleDeg = atan2(dy.toDouble(), dx.toDouble()) * (180.0 / PI)
         val nRight = angleDeg >= -67.5 && angleDeg <= 67.5
         val nLeft = angleDeg >= 112.5 || angleDeg <= -112.5
@@ -551,13 +552,13 @@ private fun PpssppCrossDpad(
 
             // Up arm
             drawRoundRect(
-                color = if (up) PpssppFillPressed else PpssppFillIdle,
+                color = if (up) Ds2FillPressed else Ds2FillIdle,
                 topLeft = Offset(cx - armThick / 2f, 2f),
                 size = Size(armThick, armLen),
                 cornerRadius = radius
             )
             drawRoundRect(
-                color = if (up) PpssppStrokePressed else PpssppStrokeIdle,
+                color = if (up) Ds2StrokePressed else Ds2StrokeIdle,
                 topLeft = Offset(cx - armThick / 2f, 2f),
                 size = Size(armThick, armLen),
                 cornerRadius = radius,
@@ -566,13 +567,13 @@ private fun PpssppCrossDpad(
 
             // Down arm
             drawRoundRect(
-                color = if (down) PpssppFillPressed else PpssppFillIdle,
+                color = if (down) Ds2FillPressed else Ds2FillIdle,
                 topLeft = Offset(cx - armThick / 2f, h - armLen - 2f),
                 size = Size(armThick, armLen),
                 cornerRadius = radius
             )
             drawRoundRect(
-                color = if (down) PpssppStrokePressed else PpssppStrokeIdle,
+                color = if (down) Ds2StrokePressed else Ds2StrokeIdle,
                 topLeft = Offset(cx - armThick / 2f, h - armLen - 2f),
                 size = Size(armThick, armLen),
                 cornerRadius = radius,
@@ -581,13 +582,13 @@ private fun PpssppCrossDpad(
 
             // Left arm
             drawRoundRect(
-                color = if (left) PpssppFillPressed else PpssppFillIdle,
+                color = if (left) Ds2FillPressed else Ds2FillIdle,
                 topLeft = Offset(2f, cy - armThick / 2f),
                 size = Size(armLen, armThick),
                 cornerRadius = radius
             )
             drawRoundRect(
-                color = if (left) PpssppStrokePressed else PpssppStrokeIdle,
+                color = if (left) Ds2StrokePressed else Ds2StrokeIdle,
                 topLeft = Offset(2f, cy - armThick / 2f),
                 size = Size(armLen, armThick),
                 cornerRadius = radius,
@@ -596,20 +597,19 @@ private fun PpssppCrossDpad(
 
             // Right arm
             drawRoundRect(
-                color = if (right) PpssppFillPressed else PpssppFillIdle,
+                color = if (right) Ds2FillPressed else Ds2FillIdle,
                 topLeft = Offset(w - armLen - 2f, cy - armThick / 2f),
                 size = Size(armLen, armThick),
                 cornerRadius = radius
             )
             drawRoundRect(
-                color = if (right) PpssppStrokePressed else PpssppStrokeIdle,
+                color = if (right) Ds2StrokePressed else Ds2StrokeIdle,
                 topLeft = Offset(w - armLen - 2f, cy - armThick / 2f),
                 size = Size(armLen, armThick),
                 cornerRadius = radius,
                 style = stroke
             )
 
-            // Subtle directional chevrons pointing toward each arm tip
             val chev = w * 0.055f
             val upPath = Path().apply {
                 moveTo(cx, armLen * 0.30f)
@@ -635,14 +635,13 @@ private fun PpssppCrossDpad(
                 lineTo(w - armLen * 0.56f, cy + chev)
                 close()
             }
-            drawPath(upPath, color = if (up) PpssppGlyphPressed else PpssppGlyphIdle)
-            drawPath(downPath, color = if (down) PpssppGlyphPressed else PpssppGlyphIdle)
-            drawPath(leftPath, color = if (left) PpssppGlyphPressed else PpssppGlyphIdle)
-            drawPath(rightPath, color = if (right) PpssppGlyphPressed else PpssppGlyphIdle)
+            drawPath(upPath, color = if (up) Ds2GlyphPressed else Ds2GlyphIdle)
+            drawPath(downPath, color = if (down) Ds2GlyphPressed else Ds2GlyphIdle)
+            drawPath(leftPath, color = if (left) Ds2GlyphPressed else Ds2GlyphIdle)
+            drawPath(rightPath, color = if (right) Ds2GlyphPressed else Ds2GlyphIdle)
 
-            // Minimalist center pivot ring
             drawCircle(
-                color = PpssppStrokeIdle.copy(alpha = 0.45f),
+                color = Ds2StrokeIdle.copy(alpha = 0.45f),
                 radius = w * 0.07f,
                 center = Offset(cx, cy),
                 style = Stroke(width = 1.2.dp.toPx())
@@ -653,7 +652,7 @@ private fun PpssppCrossDpad(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun PpssppAnalogStick(
+private fun Ds2AnalogStick(
     size: Dp,
     onAnalog: (Int, Int) -> Unit,
     modifier: Modifier = Modifier
@@ -688,8 +687,8 @@ private fun PpssppAnalogStick(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(PpssppFillIdle)
-            .border(1.5.dp, PpssppStrokeIdle, CircleShape)
+            .background(Ds2FillIdle)
+            .border(1.5.dp, Ds2StrokeIdle, CircleShape)
             .onSizeChanged { measured ->
                 centerPx = minOf(measured.width, measured.height) / 2f
             }
@@ -726,24 +725,22 @@ private fun PpssppAnalogStick(
                 true
             }
     ) {
-        // Subtle authentic PPSSPP inner guide ring + tick marks
         Canvas(modifier = Modifier.fillMaxSize()) {
             val c = Offset(this.size.width / 2f, this.size.height / 2f)
             val r = this.size.minDimension * 0.32f
             drawCircle(
-                color = PpssppStrokeIdle.copy(alpha = 0.25f),
+                color = Ds2StrokeIdle.copy(alpha = 0.25f),
                 radius = r,
                 center = c,
                 style = Stroke(width = 1.dp.toPx())
             )
             val tickInner = this.size.minDimension * 0.42f
             val tickOuter = this.size.minDimension * 0.49f
-            drawLine(PpssppStrokeIdle.copy(alpha = 0.35f), Offset(c.x, c.y - tickOuter), Offset(c.x, c.y - tickInner), strokeWidth = 1.2.dp.toPx())
-            drawLine(PpssppStrokeIdle.copy(alpha = 0.35f), Offset(c.x, c.y + tickInner), Offset(c.x, c.y + tickOuter), strokeWidth = 1.2.dp.toPx())
-            drawLine(PpssppStrokeIdle.copy(alpha = 0.35f), Offset(c.x - tickOuter, c.y), Offset(c.x - tickInner, c.y), strokeWidth = 1.2.dp.toPx())
-            drawLine(PpssppStrokeIdle.copy(alpha = 0.35f), Offset(c.x + tickInner, c.y), Offset(c.x + tickOuter, c.y), strokeWidth = 1.2.dp.toPx())
+            drawLine(Ds2StrokeIdle.copy(alpha = 0.35f), Offset(c.x, c.y - tickOuter), Offset(c.x, c.y - tickInner), strokeWidth = 1.2.dp.toPx())
+            drawLine(Ds2StrokeIdle.copy(alpha = 0.35f), Offset(c.x, c.y + tickInner), Offset(c.x, c.y + tickOuter), strokeWidth = 1.2.dp.toPx())
+            drawLine(Ds2StrokeIdle.copy(alpha = 0.35f), Offset(c.x - tickOuter, c.y), Offset(c.x - tickInner, c.y), strokeWidth = 1.2.dp.toPx())
+            drawLine(Ds2StrokeIdle.copy(alpha = 0.35f), Offset(c.x + tickInner, c.y), Offset(c.x + tickOuter, c.y), strokeWidth = 1.2.dp.toPx())
         }
-        // graphicsLayer updates on draw phase only -> 0 recompositions during drag
         Box(
             modifier = Modifier
                 .graphicsLayer {
@@ -753,7 +750,7 @@ private fun PpssppAnalogStick(
                 .size(knobSize)
                 .clip(CircleShape)
                 .background(Color(0x55FFFFFF))
-                .border(1.8.dp, PpssppStrokePressed, CircleShape)
+                .border(1.8.dp, Ds2StrokePressed, CircleShape)
         )
     }
 }

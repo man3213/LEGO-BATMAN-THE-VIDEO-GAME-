@@ -83,7 +83,7 @@ import com.example.ui.theme.GothamSurfaceElevated
 import com.example.ui.theme.GothamTextMuted
 import com.example.ui.theme.GothamTextPrimary
 import com.example.ui.theme.GothamTextSecondary
-import com.example.ui.theme.LegoBatmanPspTheme
+import com.example.ui.theme.LegoBatmanPs2Theme
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
@@ -181,6 +181,14 @@ class EmulationActivity : ComponentActivity() {
             gamePath.isNotBlank() &&
             File(gamePath).exists()
 
+        val coreLabel = when {
+            coreFile == null -> ""
+            coreFile.name.contains("pcee2", ignoreCase = true) -> "PCEE2"
+            coreFile.name.contains("pcsx2", ignoreCase = true) -> "PCSX2"
+            coreFile.name.contains("play", ignoreCase = true) -> "PLAY! HLE"
+            else -> "PS2"
+        }
+
         if (canRunNative && coreFile != null) {
             try {
                 engineRunning = true
@@ -188,6 +196,28 @@ class EmulationActivity : ComponentActivity() {
                 // Always reserve at least 640x512 so PAL/interlaced PS2 frames never clip
                 val fboW = resW.coerceAtLeast(640).coerceAtMost(deviceProfile.recommendedFboWidth.coerceAtLeast(640))
                 val fboH = resH.coerceAtLeast(512).coerceAtMost(deviceProfile.recommendedFboHeight.coerceAtLeast(512))
+                val upscaleInt = when {
+                    resW >= 1920 -> 3
+                    resW >= 1280 -> 2
+                    else -> 1
+                }
+                val isLowTier = deviceProfile.tier == com.example.data.DeviceTier.LOW
+                val biosToUse = activeBios.ifBlank {
+                    repo.listBiosFiles().firstOrNull { it.isMainRom }?.name.orEmpty()
+                }
+
+                // Write tuned ARM64 PCSX2.ini consumed by PCEE2 for MTVU, accurate blending, and AutoFlush
+                repo.writePs2IniConfig(
+                    upscaleMultiplier = upscaleInt,
+                    aspectMode = aspectMode,
+                    linearFilter = linearFilter,
+                    hwTransform = hwTransform,
+                    disableSlowEffects = disableSlowEffects,
+                    isLowTier = isLowTier,
+                    frameskip = frameskip,
+                    biosFileName = biosToUse
+                )
+
                 LibretroNative.setMaxFboSize(fboW, fboH)
                 LibretroNative.configure(
                     corePath = coreFile.absolutePath,
@@ -198,35 +228,28 @@ class EmulationActivity : ComponentActivity() {
                     linearFilter = linearFilter
                 )
 
-                val pcsx2ResMult = when {
-                    resW >= 1920 -> "3x"
-                    resW >= 1280 -> "2x"
-                    else -> "1x"
-                }
+                val pcsx2ResMult = "${upscaleInt}x"
                 // Play! core only exposes 1x | 2x | 4x | 8x (3x does not exist in Play!)
                 val playResMult = if (resW >= 1280) "2x" else "1x"
 
-                // Configure Play! (HLE ARM64) core options
+                // Configure Play! (HLE ARM64 fallback) core options
                 LibretroNative.setCoreVar("play_res_multi", playResMult)
                 LibretroNative.setCoreVar("play_bilinear_filtering", if (linearFilter) "enabled" else "disabled")
-                // Always Fit Screen so our native bridge controls aspect cleanly without double-cropping
                 LibretroNative.setCoreVar("play_presentation_mode", "Fit Screen")
 
-                // Configure PCSX2 / PCEE2 core options (strictly matched; no aggressive hacks that break color/audio)
-                val biosToUse = activeBios.ifBlank {
-                    repo.listBiosFiles().firstOrNull { it.isMainRom }?.name.orEmpty()
-                }
+                // Configure PCEE2 / PCSX2 ARM64 core options (fixes black alpha boxes & boosts MTVU speed)
                 if (biosToUse.isNotBlank()) {
                     LibretroNative.setCoreVar("pcsx2_bios", biosToUse)
                 }
-                val isLowTier = deviceProfile.tier == com.example.data.DeviceTier.LOW
                 LibretroNative.setCoreVar("pcsx2_fastboot", "enabled")
                 LibretroNative.setCoreVar("pcsx2_fast_boot", "enabled")
                 LibretroNative.setCoreVar("pcsx2_upscale_multiplier", pcsx2ResMult)
                 LibretroNative.setCoreVar("pcsx2_enable_hw_hacks", "enabled")
+                LibretroNative.setCoreVar("pcsx2_auto_flush", "enabled")
+                LibretroNative.setCoreVar("pcsx2_half_pixel_offset", "disabled")
+                LibretroNative.setCoreVar("pcsx2_mtvu", "enabled")
                 LibretroNative.setCoreVar("pcsx2_renderer", if (hwTransform) "OpenGL" else "Software")
                 LibretroNative.setCoreVar("pcsx2_bilinear_filtering", if (linearFilter) "bilinear" else "nearest")
-                // Keep 100% EE cycle rate & cycle skip off on balanced/high to prevent audio crackling & broken FX
                 LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (isLowTier && disableSlowEffects) "-1" else "0")
                 LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "2") "1" else "0")
                 LibretroNative.setCoreVar("pcsx2_speedhacks_presets", if (isLowTier) "2" else "1")
@@ -236,7 +259,7 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
                 LibretroNative.setCoreVar(
                     "pcsx2_blending_accuracy",
-                    if (!disableSlowEffects && resW >= 1280) "medium" else "basic"
+                    if (isLowTier && disableSlowEffects) "basic" else "medium"
                 )
                 LibretroNative.setCoreVar("pcsx2_widescreen_hint", if (aspectMode == 0) "enabled" else "disabled")
             } catch (t: Throwable) {
@@ -250,7 +273,7 @@ class EmulationActivity : ComponentActivity() {
         }
 
         setContent {
-            LegoBatmanPspTheme {
+            LegoBatmanPs2Theme {
                 var showPad by remember { mutableStateOf(initialVirtualPad) }
                 var showFps by remember { mutableStateOf(initialShowFps) }
                 var showMenu by remember { mutableStateOf(false) }
@@ -373,13 +396,17 @@ class EmulationActivity : ComponentActivity() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (showFps && engineRunning) {
+                            val badgeText = if (coreLabel.isNotEmpty()) "$currentFps FPS • $coreLabel" else "$currentFps FPS"
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = GothamMidnight.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, GothamGoldBorder)
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (coreLabel == "PLAY! HLE") StatusWarning else GothamGoldBorder
+                                )
                             ) {
                                 Text(
-                                    text = "$currentFps FPS",
+                                    text = badgeText,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (currentFps >= 50) StatusSuccess else GothamGold,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)

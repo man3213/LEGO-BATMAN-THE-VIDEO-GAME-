@@ -892,7 +892,7 @@ namespace {
                 if (data) *static_cast<unsigned*>(data) = RETRO_LANGUAGE_ENGLISH;
                 return true;
             case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-                if (data) *static_cast<unsigned*>(data) = 0; // Prefer legacy retro_variable strings
+                if (data) *static_cast<unsigned*>(data) = 1; // Enable structured V1 core options for PCEE2/PCSX2
                 return true;
             case RETRO_ENVIRONMENT_SET_VARIABLES:
                 parse_set_variables(static_cast<const struct retro_variable*>(data));
@@ -932,6 +932,10 @@ namespace {
                 cb->get_current_framebuffer = get_current_fb;
                 cb->get_proc_address = get_proc_addr;
                 g_hw_render = *cb;
+                LOGI("HW render negotiated: type=%u ver=%u.%u depth=%d stencil=%d bottomLeft=%d",
+                     static_cast<unsigned>(cb->context_type),
+                     cb->version_major, cb->version_minor,
+                     cb->depth ? 1 : 0, cb->stencil ? 1 : 0, cb->bottom_left_origin ? 1 : 0);
                 return true;
             }
             case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
@@ -1056,15 +1060,13 @@ namespace {
 
         glUseProgram(g_program);
         glBindTexture(GL_TEXTURE_2D, tex);
-        if (tex != g_cached_tex || lin != g_cached_filter) {
-            const GLint filter = lin ? GL_LINEAR : GL_NEAREST;
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            g_cached_tex = tex;
-            g_cached_filter = lin;
-        }
+        const GLint filter = lin ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        g_cached_tex = tex;
+        g_cached_filter = lin;
         if (g_uni_tex >= 0) glUniform1i(g_uni_tex, 0);
         if (g_uni_swap_rb >= 0) glUniform1f(g_uni_swap_rb, swapRB ? 1.0f : 0.0f);
 
