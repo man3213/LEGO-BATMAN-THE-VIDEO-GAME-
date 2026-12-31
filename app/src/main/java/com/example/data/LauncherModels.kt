@@ -23,11 +23,49 @@ import java.io.FileOutputStream
 
 private val Context.dataStore by preferencesDataStore("lego_batman_ps2_prefs")
 
+enum class RenderBackendMode(val label: String, val badge: String) {
+    AUTO_VULKAN("Auto (Vulkan → GLES 3.2)", "AUTO VK"),
+    FORCE_VULKAN("Paksa Vulkan Zero-Copy", "VULKAN"),
+    FORCE_GLES("OpenGL ES 3.2 (Stabil)", "GLES 3.2")
+}
+
+enum class BlendingAccuracyMode(val iniValue: Int, val coreValue: String, val label: String) {
+    MINIMUM(0, "minimum", "Minimum (Cepat)"),
+    BASIC(1, "basic", "Basic (Seimbang)"),
+    MEDIUM(2, "medium", "Medium (Anti Kotak Hitam)"),
+    HIGH(3, "high", "High (Akurat)")
+}
+
+enum class HwDownloadMode(val iniValue: Int, val coreValue: String, val label: String) {
+    ACCURATE(0, "accurate", "Accurate (Default)"),
+    NO_READBACKS(1, "no_readbacks", "No Readbacks (Cepat)"),
+    UNSYNCHRONIZED(2, "unsynchronized", "Unsynchronized (Seimbang)")
+}
+
+enum class ColorPreset(
+    val label: String,
+    val brightness: Float,
+    val contrast: Float,
+    val gamma: Float,
+    val saturation: Float,
+    val expandTvRange: Boolean
+) {
+    PS2_STANDARD("Standar PS2", 0.0f, 1.0f, 1.0f, 1.0f, false),
+    VIVID_AMOLED("Vibrant AMOLED", 0.02f, 1.08f, 1.05f, 1.22f, false),
+    BRIGHT_GOTHAM("Terang Gotham", 0.07f, 1.06f, 1.18f, 1.06f, true),
+    CUSTOM("Kustom", 0.0f, 1.0f, 1.0f, 1.0f, false)
+}
+
 data class GraphicsSettings(
-    val resolution: String = "640x448", // Default 1x PS2 native smooth; upgradeable to 2x HD / 3x FHD
-    val frameskip: String = "auto",     // "0", "1", "2", "auto"
-    val aspectMode: Int = 0,            // 0=16:9 Widescreen, 1=4:3 PS2 Klasik, 2=Full
+    val backendMode: RenderBackendMode = RenderBackendMode.AUTO_VULKAN,
+    val resolution: String = "640x448",
+    val frameskip: String = "auto",
+    val aspectMode: Int = 0,
     val renderingMode: String = "Buffered rendering",
+    val blendingAccuracy: BlendingAccuracyMode = BlendingAccuracyMode.MEDIUM,
+    val hwDownloadMode: HwDownloadMode = HwDownloadMode.ACCURATE,
+    val autoFlush: Boolean = true,
+    val halfPixelOffset: Boolean = false,
     val linearFilter: Boolean = true,
     val hardwareTransform: Boolean = true,
     val vertexCache: Boolean = true,
@@ -36,6 +74,17 @@ data class GraphicsSettings(
     val lazyTextureCaching: Boolean = true,
     val softwareSkinning: Boolean = true,
     val cacheIsoInRam: Boolean = false,
+    val enableShaderCache: Boolean = true,
+    val syncRefreshRate: Boolean = true,
+    val thermalProtection: Boolean = true,
+    val allowHleFallback: Boolean = false,
+    val colorPreset: ColorPreset = ColorPreset.PS2_STANDARD,
+    val brightness: Float = 0.0f,
+    val contrast: Float = 1.0f,
+    val gamma: Float = 1.0f,
+    val saturation: Float = 1.0f,
+    val expandTvRange: Boolean = false,
+    val swapRedBlue: Boolean = false,
     val showFps: Boolean = true,
     val activeDriverName: String = DEFAULT_DRIVER_NAME,
     val activeBiosName: String = "",
@@ -58,7 +107,12 @@ data class ImportedGame(
     val sizeBytes: Long,
     val lastPlayedMs: Long = 0L,
     val hasSaveState: Boolean = false,
-    val isSlowStorage: Boolean = false
+    val isSlowStorage: Boolean = false,
+    val regionProfile: GameRegionProfile = GameRegionProfile(
+        serial = "SLUS-21785",
+        region = GameRegion.NTSC_U,
+        title = "LEGO Batman: The Videogame"
+    )
 ) {
     val sizeMb: Long get() = (sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
 }
@@ -95,7 +149,10 @@ data class EngineStatus(
     val supportedAbis: String,
     val coreSizeMb: Float,
     val bridgeError: String? = null,
-    val usesHleFallback: Boolean = false
+    val usesHleFallback: Boolean = false,
+    val supportsVulkan: Boolean = false,
+    val vulkanVersionLabel: String = "Tidak Didukung",
+    val shaderCacheMb: Float = 0f
 ) {
     val isPlayable: Boolean get() = bridgeLoaded && corePresent
 }
@@ -139,10 +196,15 @@ class LauncherRepository(private val context: Context) {
     }
 
     private object Keys {
+        val BACKEND_MODE = stringPreferencesKey("backend_mode")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FRAMESKIP = stringPreferencesKey("frameskip")
         val ASPECT = intPreferencesKey("aspect")
         val RENDERING_MODE = stringPreferencesKey("rendering_mode")
+        val BLENDING_ACCURACY = stringPreferencesKey("blending_accuracy")
+        val HW_DOWNLOAD_MODE = stringPreferencesKey("hw_download_mode")
+        val AUTO_FLUSH = booleanPreferencesKey("auto_flush")
+        val HALF_PIXEL_OFFSET = booleanPreferencesKey("half_pixel_offset")
         val FILTER = booleanPreferencesKey("linear_filter")
         val HW_TRANSFORM = booleanPreferencesKey("hw_transform")
         val VERTEX_CACHE = booleanPreferencesKey("vertex_cache")
@@ -151,6 +213,17 @@ class LauncherRepository(private val context: Context) {
         val LAZY_TEX_CACHE = booleanPreferencesKey("lazy_tex_cache")
         val SW_SKINNING = booleanPreferencesKey("sw_skinning")
         val CACHE_ISO = booleanPreferencesKey("cache_iso")
+        val SHADER_CACHE = booleanPreferencesKey("enable_shader_cache")
+        val SYNC_REFRESH = booleanPreferencesKey("sync_refresh_rate")
+        val THERMAL_PROT = booleanPreferencesKey("thermal_protection")
+        val ALLOW_HLE = booleanPreferencesKey("allow_hle_fallback")
+        val COLOR_PRESET = stringPreferencesKey("color_preset")
+        val BRIGHTNESS = floatPreferencesKey("color_brightness")
+        val CONTRAST = floatPreferencesKey("color_contrast")
+        val GAMMA = floatPreferencesKey("color_gamma")
+        val SATURATION = floatPreferencesKey("color_saturation")
+        val EXPAND_TV = booleanPreferencesKey("color_expand_tv")
+        val SWAP_RB = booleanPreferencesKey("color_swap_rb")
         val SHOW_FPS = booleanPreferencesKey("show_fps")
         val DRIVER = stringPreferencesKey("driver_name")
         val BIOS = stringPreferencesKey("ps2_bios_name")
@@ -163,10 +236,21 @@ class LauncherRepository(private val context: Context) {
 
     val settingsFlow: Flow<GraphicsSettings> = context.dataStore.data.map { prefs ->
         GraphicsSettings(
+            backendMode = prefs[Keys.BACKEND_MODE]?.let { v ->
+                RenderBackendMode.entries.firstOrNull { it.name == v }
+            } ?: RenderBackendMode.AUTO_VULKAN,
             resolution = prefs[Keys.RESOLUTION] ?: "640x448",
             frameskip = prefs[Keys.FRAMESKIP] ?: "auto",
             aspectMode = prefs[Keys.ASPECT] ?: 0,
             renderingMode = prefs[Keys.RENDERING_MODE] ?: "Buffered rendering",
+            blendingAccuracy = prefs[Keys.BLENDING_ACCURACY]?.let { v ->
+                BlendingAccuracyMode.entries.firstOrNull { it.name == v }
+            } ?: BlendingAccuracyMode.MEDIUM,
+            hwDownloadMode = prefs[Keys.HW_DOWNLOAD_MODE]?.let { v ->
+                HwDownloadMode.entries.firstOrNull { it.name == v }
+            } ?: HwDownloadMode.ACCURATE,
+            autoFlush = prefs[Keys.AUTO_FLUSH] ?: true,
+            halfPixelOffset = prefs[Keys.HALF_PIXEL_OFFSET] ?: false,
             linearFilter = prefs[Keys.FILTER] ?: true,
             hardwareTransform = prefs[Keys.HW_TRANSFORM] ?: true,
             vertexCache = prefs[Keys.VERTEX_CACHE] ?: true,
@@ -175,6 +259,19 @@ class LauncherRepository(private val context: Context) {
             lazyTextureCaching = prefs[Keys.LAZY_TEX_CACHE] ?: true,
             softwareSkinning = prefs[Keys.SW_SKINNING] ?: true,
             cacheIsoInRam = prefs[Keys.CACHE_ISO] ?: false,
+            enableShaderCache = prefs[Keys.SHADER_CACHE] ?: true,
+            syncRefreshRate = prefs[Keys.SYNC_REFRESH] ?: true,
+            thermalProtection = prefs[Keys.THERMAL_PROT] ?: true,
+            allowHleFallback = prefs[Keys.ALLOW_HLE] ?: false,
+            colorPreset = prefs[Keys.COLOR_PRESET]?.let { v ->
+                ColorPreset.entries.firstOrNull { it.name == v }
+            } ?: ColorPreset.PS2_STANDARD,
+            brightness = prefs[Keys.BRIGHTNESS] ?: 0.0f,
+            contrast = prefs[Keys.CONTRAST] ?: 1.0f,
+            gamma = prefs[Keys.GAMMA] ?: 1.0f,
+            saturation = prefs[Keys.SATURATION] ?: 1.0f,
+            expandTvRange = prefs[Keys.EXPAND_TV] ?: false,
+            swapRedBlue = prefs[Keys.SWAP_RB] ?: false,
             showFps = prefs[Keys.SHOW_FPS] ?: true,
             activeDriverName = prefs[Keys.DRIVER]?.takeIf {
                 it.isNotBlank() && it != GraphicsSettings.LEGACY_DEFAULT_DRIVER_NAME
@@ -189,10 +286,15 @@ class LauncherRepository(private val context: Context) {
 
     suspend fun saveSettings(s: GraphicsSettings) {
         context.dataStore.edit { p ->
+            p[Keys.BACKEND_MODE] = s.backendMode.name
             p[Keys.RESOLUTION] = s.resolution
             p[Keys.FRAMESKIP] = s.frameskip
             p[Keys.ASPECT] = s.aspectMode
             p[Keys.RENDERING_MODE] = s.renderingMode
+            p[Keys.BLENDING_ACCURACY] = s.blendingAccuracy.name
+            p[Keys.HW_DOWNLOAD_MODE] = s.hwDownloadMode.name
+            p[Keys.AUTO_FLUSH] = s.autoFlush
+            p[Keys.HALF_PIXEL_OFFSET] = s.halfPixelOffset
             p[Keys.FILTER] = s.linearFilter
             p[Keys.HW_TRANSFORM] = s.hardwareTransform
             p[Keys.VERTEX_CACHE] = s.vertexCache
@@ -201,6 +303,17 @@ class LauncherRepository(private val context: Context) {
             p[Keys.LAZY_TEX_CACHE] = s.lazyTextureCaching
             p[Keys.SW_SKINNING] = s.softwareSkinning
             p[Keys.CACHE_ISO] = s.cacheIsoInRam
+            p[Keys.SHADER_CACHE] = s.enableShaderCache
+            p[Keys.SYNC_REFRESH] = s.syncRefreshRate
+            p[Keys.THERMAL_PROT] = s.thermalProtection
+            p[Keys.ALLOW_HLE] = s.allowHleFallback
+            p[Keys.COLOR_PRESET] = s.colorPreset.name
+            p[Keys.BRIGHTNESS] = s.brightness
+            p[Keys.CONTRAST] = s.contrast
+            p[Keys.GAMMA] = s.gamma
+            p[Keys.SATURATION] = s.saturation
+            p[Keys.EXPAND_TV] = s.expandTvRange
+            p[Keys.SWAP_RB] = s.swapRedBlue
             p[Keys.SHOW_FPS] = s.showFps
             p[Keys.DRIVER] = s.activeDriverName
             p[Keys.BIOS] = s.activeBiosName
@@ -223,6 +336,9 @@ class LauncherRepository(private val context: Context) {
     fun getDriversDir(): File = File(context.filesDir, "drivers").apply { mkdirs() }
     fun getSystemDir(): File = File(context.filesDir, "system").apply { mkdirs() }
     fun getPs2BiosDir(): File = File(getSystemDir(), "pcsx2/bios").apply { mkdirs() }
+    fun getShaderCacheDir(): File = File(getSystemDir(), "pcsx2/cache").apply { mkdirs() }
+    fun getPatchesDir(): File = File(getSystemDir(), "pcsx2/patches").apply { mkdirs() }
+    fun getGameSettingsDir(): File = File(getSystemDir(), "pcsx2/gamesettings").apply { mkdirs() }
     fun getSavesDir(): File = File(context.filesDir, "saves").apply { mkdirs() }
     fun getStatesDir(): File = File(context.filesDir, "states").apply { mkdirs() }
 
@@ -357,6 +473,7 @@ class LauncherRepository(private val context: Context) {
                     val display = if (rawBase.isNotEmpty()) rawBase else file.name
                     val lastPlayed = prefs[Keys.lastPlayedKey(file.name)] ?: 0L
                     val hasState = getSaveStateFile(file.name).let { it.exists() && it.length() > 0L }
+                    val regionProfile = Ps2RegionDetector.detectFromNameAndFile(file.name, file.absolutePath)
                     ImportedGame(
                         name = file.name,
                         displayTitle = display,
@@ -365,7 +482,8 @@ class LauncherRepository(private val context: Context) {
                         sizeBytes = file.length(),
                         lastPlayedMs = lastPlayed,
                         hasSaveState = hasState,
-                        isSlowStorage = isSlow
+                        isSlowStorage = isSlow,
+                        regionProfile = regionProfile
                     )
                 }
                 ?: emptyList()
@@ -454,6 +572,14 @@ class LauncherRepository(private val context: Context) {
         return saves + states
     }
 
+    fun getShaderCacheUsageBytes(): Long {
+        return getShaderCacheDir().walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    fun clearShaderCache() {
+        getShaderCacheDir().walkBottomUp().forEach { if (it.isFile) it.delete() }
+    }
+
     fun clearAllSaveStates() {
         getStatesDir().listFiles()?.forEach { if (it.isFile) it.delete() }
     }
@@ -465,23 +591,27 @@ class LauncherRepository(private val context: Context) {
         val coreFile = resolveBestPs2Core(hasBios)
         val resDir = File(getSystemDir(), "pcsx2/resources")
         val assetsReady = (resDir.exists() && resDir.listFiles()?.isNotEmpty() == true) ||
-            File(getSystemDir(), "pcsx2/GameIndex.yaml").exists()
-        val am = context.getSystemService(ActivityManager::class.java)
-        val glesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
+            File(getSystemDir(), "pcsx2/GameIndex.yaml").exists() ||
+            File(getSystemDir(), "pcsx2/resources/GameIndex.yaml").exists()
+        val profile = detectDeviceProfile()
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
         val coreName = coreFile?.name ?: "libpcee2_libretro.so / libplay_libretro.so"
         val isHleFallback = coreFile?.name == "libplay_libretro.so"
+        val cacheMb = getShaderCacheUsageBytes() / (1024f * 1024f)
         return EngineStatus(
             bridgeLoaded = LibretroNative.isBridgeAvailable,
             corePresent = coreFile != null,
             assetsReady = assetsReady,
             biosReady = hasBios,
             coreFileName = coreName,
-            glesVersion = glesVer,
+            glesVersion = profile.glesVersion,
             supportedAbis = abis,
             coreSizeMb = if (coreFile != null) coreFile.length() / (1024f * 1024f) else 0f,
             bridgeError = LibretroNative.loadError,
-            usesHleFallback = isHleFallback
+            usesHleFallback = isHleFallback,
+            supportsVulkan = profile.supportsVulkan11,
+            vulkanVersionLabel = profile.vulkanVersionLabel,
+            shaderCacheMb = cacheMb
         )
     }
 
@@ -624,6 +754,9 @@ class LauncherRepository(private val context: Context) {
         File(destRoot, "bios").mkdirs()
         File(destRoot, "inis").mkdirs()
         File(destRoot, "memcards").mkdirs()
+        File(destRoot, "cache").mkdirs()
+        File(destRoot, "patches").mkdirs()
+        File(destRoot, "gamesettings").mkdirs()
         val resourcesDir = File(destRoot, "resources")
         if (resourcesDir.exists() && resourcesDir.listFiles()?.isNotEmpty() == true) return true
         return try {
@@ -637,11 +770,12 @@ class LauncherRepository(private val context: Context) {
     }
 
     /**
-     * Writes an optimized ARM64 baseline PCSX2.ini consumed by PCEE2 (system/pcsx2/inis/PCSX2.ini).
-     * Enables MTVU multi-threading, accurate blending (eliminates black alpha boxes on HUD/glows),
-     * AutoFlush sprites, and safe OpenGL ES 3.2 rendering without overwriting BIOS/memcard data.
+     * Writes an optimized ARM64 PCSX2.ini consumed by PCEE2 (system/pcsx2/inis/PCSX2.ini)
+     * plus a per-region gamesettings/<SERIAL>.ini override tuned for LEGO Batman PS2.
+     * Renderer IDs match upstream PCSX2: 14 = Vulkan, 12 = OpenGL/GLES, 13 = Software.
      */
     fun writePs2IniConfig(
+        useVulkan: Boolean,
         upscaleMultiplier: Int,
         aspectMode: Int,
         linearFilter: Boolean,
@@ -649,16 +783,37 @@ class LauncherRepository(private val context: Context) {
         disableSlowEffects: Boolean,
         isLowTier: Boolean,
         frameskip: String,
-        biosFileName: String
+        biosFileName: String,
+        blendingAccuracy: BlendingAccuracyMode = BlendingAccuracyMode.MEDIUM,
+        hwDownloadMode: HwDownloadMode = HwDownloadMode.ACCURATE,
+        autoFlush: Boolean = true,
+        halfPixelOffset: Boolean = false,
+        fastMemory: Boolean = true,
+        enableShaderCache: Boolean = true,
+        enablePatches: Boolean = true,
+        regionSerial: String? = null
     ): Boolean {
         return try {
             val iniDir = File(getSystemDir(), "pcsx2/inis").apply { mkdirs() }
             val iniFile = File(iniDir, "PCSX2.ini")
-            val rendererId = if (hwTransform) 12 else 13 // 12 = OpenGL / GLES 3.2, 13 = Software
-            val blendLevel = if (isLowTier && disableSlowEffects) 1 else 2 // 1=Basic, 2=Medium (fixes black alpha boxes)
+            val cacheDir = getShaderCacheDir()
+            val patchesDir = getPatchesDir()
+            val biosDir = getPs2BiosDir()
+            val memcardsDir = File(getSystemDir(), "pcsx2/memcards").apply { mkdirs() }
+
+            val rendererId = when {
+                !hwTransform -> 13 // Software
+                useVulkan -> 14    // Vulkan zero-copy
+                else -> 12         // OpenGL ES 3.2
+            }
+            val blendLevel = if (isLowTier && disableSlowEffects && blendingAccuracy.iniValue > 1) {
+                1
+            } else {
+                blendingAccuracy.iniValue
+            }
             val cycleRate = if (isLowTier && disableSlowEffects) -1 else 0
             val cycleSkip = if (frameskip == "2") 1 else 0
-            val texFilter = if (linearFilter) 1 else 0 // 1 = Bilinear PS2 (avoids sprite seams)
+            val texFilter = if (linearFilter) 1 else 0
             val aspectStr = when (aspectMode) {
                 1 -> "4:3"
                 2 -> "Stretch"
@@ -668,17 +823,23 @@ class LauncherRepository(private val context: Context) {
             val content = buildString {
                 appendLine("[EmuCore]")
                 appendLine("EnableFastBoot = true")
-                appendLine("EnablePatches = true")
+                appendLine("EnablePatches = $enablePatches")
                 appendLine("EnableWideScreenPatches = ${aspectMode == 0}")
                 appendLine("EnableCheats = false")
                 appendLine("EnableThreadPinning = false")
+                appendLine()
+                appendLine("[Folders]")
+                appendLine("Bios = ${biosDir.absolutePath}")
+                appendLine("MemoryCards = ${memcardsDir.absolutePath}")
+                appendLine("Patches = ${patchesDir.absolutePath}")
+                appendLine("Cache = ${cacheDir.absolutePath}")
                 appendLine()
                 appendLine("[EmuCore/CPU/Recompiler]")
                 appendLine("EnableEE = true")
                 appendLine("EnableIOP = true")
                 appendLine("EnableVU0 = true")
                 appendLine("EnableVU1 = true")
-                appendLine("EnableFastmem = true")
+                appendLine("EnableFastmem = $fastMemory")
                 appendLine("PauseOnTLBMiss = false")
                 appendLine()
                 appendLine("[EmuCore/Speedhacks]")
@@ -705,19 +866,43 @@ class LauncherRepository(private val context: Context) {
                 appendLine("pcrtc_antiblur = true")
                 appendLine("deinterlace_mode = 0")
                 appendLine("disable_interlace_offset = true")
+                appendLine("DisableShaderCache = ${!enableShaderCache}")
                 appendLine("UserHacks = true")
-                appendLine("UserHacks_AutoFlush = 1")
+                appendLine("UserHacks_AutoFlush = ${if (autoFlush) 1 else 0}")
                 appendLine("UserHacks_round_sprite_offset = 1")
-                appendLine("UserHacks_HalfPixelOffset = 0")
+                appendLine("UserHacks_HalfPixelOffset = ${if (halfPixelOffset) 1 else 0}")
                 appendLine("UserHacks_Disable_Depth_Support = false")
                 appendLine("UserHacks_CPU_FB_Conversion = false")
                 appendLine("UserHacks_DisablePartialInvalidation = false")
-                appendLine("HWDownloadMode = 0")
+                appendLine("HWDownloadMode = ${hwDownloadMode.iniValue}")
                 appendLine()
                 appendLine("[Filenames]")
                 append(biosLine)
             }
             iniFile.writeText(content)
+
+            if (!regionSerial.isNullOrBlank() &&
+                (regionSerial.startsWith("SLUS") || regionSerial.startsWith("SLES") || regionSerial.startsWith("SLPS"))
+            ) {
+                val gsDir = getGameSettingsDir()
+                val overrideFile = File(gsDir, "$regionSerial.ini")
+                overrideFile.writeText(
+                    buildString {
+                        appendLine("[EmuCore/GS]")
+                        appendLine("Renderer = $rendererId")
+                        appendLine("accurate_blending_unit = $blendLevel")
+                        appendLine("accurate_date = 1")
+                        appendLine("UserHacks = true")
+                        appendLine("UserHacks_AutoFlush = ${if (autoFlush) 1 else 0}")
+                        appendLine("UserHacks_round_sprite_offset = 1")
+                        appendLine("UserHacks_HalfPixelOffset = ${if (halfPixelOffset) 1 else 0}")
+                        appendLine("HWDownloadMode = ${hwDownloadMode.iniValue}")
+                        appendLine("DisableShaderCache = ${!enableShaderCache}")
+                        appendLine("pcrtc_antiblur = true")
+                        appendLine("disable_interlace_offset = true")
+                    }
+                )
+            }
             true
         } catch (_: Exception) {
             false

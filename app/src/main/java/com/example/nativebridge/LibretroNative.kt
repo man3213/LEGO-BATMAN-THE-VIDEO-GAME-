@@ -1,8 +1,11 @@
 package com.example.nativebridge
 
+import android.view.Surface
+
 /**
  * Safe JNI bridge wrapper for the native C++ Libretro PS2 host (libretrobridge.so).
- * Supports PCEE2 / LRPS2 / PCSX2 (with PS2 BIOS) and Play! (HLE ARM64) cores.
+ * Supports PCEE2 / PCSX2 (with PS2 BIOS, Vulkan zero-copy + OpenGL ES 3.2 fallback)
+ * and Play! (optional HLE ARM64 fallback).
  * Gracefully degrades when running builds compiled without NDK / PS2 cores.
  */
 object LibretroNative {
@@ -49,13 +52,36 @@ object LibretroNative {
         linearFilter: Boolean
     )
 
+    external fun setPreferredBackend(preferVulkan: Boolean)
+    external fun setTargetFpsOverride(targetHz: Double)
     external fun setMaxFboSize(width: Int, height: Int)
     external fun updateDisplayOptions(aspectMode: Int, linearFilter: Boolean)
+    external fun updateColorOptions(
+        brightness: Float,
+        contrast: Float,
+        gamma: Float,
+        saturation: Float,
+        expandTvRange: Boolean,
+        swapRedBlue: Boolean
+    )
     external fun setCoreVar(key: String, value: String)
     external fun getLastError(): String
+    external fun getActiveBackendName(): String
+    external fun getFrameTimeMs(): Float
+    external fun getAudioBufferMs(): Int
+    external fun isVulkanLoaderAvailable(): Boolean
+
+    // OpenGL ES 3.2 path
     external fun onSurfaceCreated(): Boolean
     external fun onSurfaceChanged(width: Int, height: Int)
     external fun onDrawFrame(): Boolean
+
+    // Vulkan zero-copy path
+    external fun onVulkanSurfaceCreated(surface: Surface, width: Int, height: Int): Boolean
+    external fun onVulkanSurfaceChanged(surface: Surface, width: Int, height: Int)
+    external fun onVulkanDrawFrame(): Boolean
+    external fun onVulkanSurfaceDestroyed()
+
     external fun setPaused(paused: Boolean)
     external fun resetGame()
     external fun saveState(statePath: String): Boolean

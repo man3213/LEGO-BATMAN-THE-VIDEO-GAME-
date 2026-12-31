@@ -45,11 +45,15 @@ import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -58,7 +62,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,7 +82,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.GamepadDeviceInfo
 import com.example.data.GamepadLiveState
+import com.example.data.ImportedGame
 import com.example.data.LauncherRepository
+import com.example.data.PnachPatchManager
 import com.example.ui.DriversTab
 import com.example.ui.GamepadTab
 import com.example.ui.GamesTab
@@ -89,6 +97,7 @@ import com.example.ui.theme.GothamGoldContainer
 import com.example.ui.theme.GothamMidnight
 import com.example.ui.theme.GothamNavy
 import com.example.ui.theme.GothamSurface
+import com.example.ui.theme.GothamSurfaceElevated
 import com.example.ui.theme.GothamTextMuted
 import com.example.ui.theme.GothamTextSecondary
 import com.example.ui.theme.LegoBatmanPs2Theme
@@ -103,7 +112,8 @@ import kotlin.math.abs
 class MainActivity : ComponentActivity() {
 
     private val repo by lazy { LauncherRepository(applicationContext) }
-    private val viewModel: LauncherViewModel by viewModels { LauncherViewModel.Factory(repo) }
+    private val patchManager by lazy { PnachPatchManager(applicationContext) }
+    private val viewModel: LauncherViewModel by viewModels { LauncherViewModel.Factory(repo, patchManager) }
 
     private val _livePadState = MutableStateFlow(GamepadLiveState())
     val livePadState: StateFlow<GamepadLiveState> = _livePadState.asStateFlow()
@@ -281,8 +291,60 @@ private fun LauncherScreen(
         if (uri != null) viewModel.importBios(uri)
     }
 
+    val patchPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importPatch(uri)
+    }
+
     val driverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importDriver(uri)
+    }
+
+    var pendingLaunchWithoutBios by remember { mutableStateOf<ImportedGame?>(null) }
+
+    fun launchGame(game: ImportedGame) {
+        viewModel.markGamePlayed(game.name)
+        val intent = Intent(ctx, EmulationActivity::class.java).apply {
+            putExtra(EmulationActivity.EXTRA_GAME_PATH, game.path)
+            putExtra(EmulationActivity.EXTRA_GAME_NAME, game.name)
+            putExtra(EmulationActivity.EXTRA_GAME_TITLE, game.displayTitle)
+            putExtra(EmulationActivity.EXTRA_BACKEND_MODE, settings.backendMode.name)
+            putExtra(EmulationActivity.EXTRA_RESOLUTION, settings.resolution)
+            putExtra(EmulationActivity.EXTRA_FRAMESKIP, settings.frameskip)
+            putExtra(EmulationActivity.EXTRA_ASPECT_MODE, settings.aspectMode)
+            putExtra(EmulationActivity.EXTRA_RENDERING_MODE, settings.renderingMode)
+            putExtra(EmulationActivity.EXTRA_BLENDING_ACCURACY, settings.blendingAccuracy.name)
+            putExtra(EmulationActivity.EXTRA_HW_DOWNLOAD_MODE, settings.hwDownloadMode.name)
+            putExtra(EmulationActivity.EXTRA_AUTO_FLUSH, settings.autoFlush)
+            putExtra(EmulationActivity.EXTRA_HALF_PIXEL_OFFSET, settings.halfPixelOffset)
+            putExtra(EmulationActivity.EXTRA_LINEAR_FILTER, settings.linearFilter)
+            putExtra(EmulationActivity.EXTRA_HW_TRANSFORM, settings.hardwareTransform)
+            putExtra(EmulationActivity.EXTRA_VERTEX_CACHE, settings.vertexCache)
+            putExtra(EmulationActivity.EXTRA_FAST_MEMORY, settings.fastMemory)
+            putExtra(EmulationActivity.EXTRA_DISABLE_SLOW_EFFECTS, settings.disableSlowEffects)
+            putExtra(EmulationActivity.EXTRA_LAZY_TEX_CACHE, settings.lazyTextureCaching)
+            putExtra(EmulationActivity.EXTRA_SW_SKINNING, settings.softwareSkinning)
+            putExtra(EmulationActivity.EXTRA_CACHE_ISO, settings.cacheIsoInRam)
+            putExtra(EmulationActivity.EXTRA_ENABLE_SHADER_CACHE, settings.enableShaderCache)
+            putExtra(EmulationActivity.EXTRA_SYNC_REFRESH_RATE, settings.syncRefreshRate)
+            putExtra(EmulationActivity.EXTRA_THERMAL_PROTECTION, settings.thermalProtection)
+            putExtra(EmulationActivity.EXTRA_ALLOW_HLE_FALLBACK, settings.allowHleFallback)
+            putExtra(EmulationActivity.EXTRA_BRIGHTNESS, settings.brightness)
+            putExtra(EmulationActivity.EXTRA_CONTRAST, settings.contrast)
+            putExtra(EmulationActivity.EXTRA_GAMMA, settings.gamma)
+            putExtra(EmulationActivity.EXTRA_SATURATION, settings.saturation)
+            putExtra(EmulationActivity.EXTRA_EXPAND_TV_RANGE, settings.expandTvRange)
+            putExtra(EmulationActivity.EXTRA_SWAP_RB, settings.swapRedBlue)
+            putExtra(EmulationActivity.EXTRA_REGION_SERIAL, game.regionProfile.serial)
+            putExtra(EmulationActivity.EXTRA_REGION_VSYNC_HZ, game.regionProfile.region.targetVsyncHz)
+            putExtra(EmulationActivity.EXTRA_DEVICE_TIER, uiState.deviceProfile.tier.name)
+            putExtra(EmulationActivity.EXTRA_ACTIVE_BIOS, settings.activeBiosName)
+            putExtra(EmulationActivity.EXTRA_SHOW_FPS, settings.showFps)
+            putExtra(EmulationActivity.EXTRA_VIRTUAL_PAD, settings.showVirtualPad)
+            putExtra(EmulationActivity.EXTRA_PAD_OPACITY, settings.padOpacity)
+            putExtra(EmulationActivity.EXTRA_PAD_SCALE, settings.padScale)
+            putExtra(EmulationActivity.EXTRA_HAPTIC, settings.hapticFeedback)
+        }
+        ctx.startActivity(intent)
     }
 
     val tabs = listOf(
@@ -408,34 +470,16 @@ private fun LauncherScreen(
                                 onAddBios = { biosPicker.launch(arrayOf("*/*")) },
                                 onSelectBios = viewModel::selectBios,
                                 onDeleteBios = viewModel::deleteBios,
+                                onImportPatch = { patchPicker.launch(arrayOf("*/*")) },
+                                onTogglePatch = viewModel::togglePatch,
+                                onDeletePatch = viewModel::deletePatch,
                                 onSearchChange = viewModel::updateSearchQuery,
                                 onPlay = { game ->
-                                    viewModel.markGamePlayed(game.name)
-                                    val intent = Intent(ctx, EmulationActivity::class.java).apply {
-                                        putExtra(EmulationActivity.EXTRA_GAME_PATH, game.path)
-                                        putExtra(EmulationActivity.EXTRA_GAME_NAME, game.name)
-                                        putExtra(EmulationActivity.EXTRA_GAME_TITLE, game.displayTitle)
-                                        putExtra(EmulationActivity.EXTRA_RESOLUTION, settings.resolution)
-                                        putExtra(EmulationActivity.EXTRA_FRAMESKIP, settings.frameskip)
-                                        putExtra(EmulationActivity.EXTRA_ASPECT_MODE, settings.aspectMode)
-                                        putExtra(EmulationActivity.EXTRA_RENDERING_MODE, settings.renderingMode)
-                                        putExtra(EmulationActivity.EXTRA_LINEAR_FILTER, settings.linearFilter)
-                                        putExtra(EmulationActivity.EXTRA_HW_TRANSFORM, settings.hardwareTransform)
-                                        putExtra(EmulationActivity.EXTRA_VERTEX_CACHE, settings.vertexCache)
-                                        putExtra(EmulationActivity.EXTRA_FAST_MEMORY, settings.fastMemory)
-                                        putExtra(EmulationActivity.EXTRA_DISABLE_SLOW_EFFECTS, settings.disableSlowEffects)
-                                        putExtra(EmulationActivity.EXTRA_LAZY_TEX_CACHE, settings.lazyTextureCaching)
-                                        putExtra(EmulationActivity.EXTRA_SW_SKINNING, settings.softwareSkinning)
-                                        putExtra(EmulationActivity.EXTRA_CACHE_ISO, settings.cacheIsoInRam)
-                                        putExtra(EmulationActivity.EXTRA_DEVICE_TIER, uiState.deviceProfile.tier.name)
-                                        putExtra(EmulationActivity.EXTRA_ACTIVE_BIOS, settings.activeBiosName)
-                                        putExtra(EmulationActivity.EXTRA_SHOW_FPS, settings.showFps)
-                                        putExtra(EmulationActivity.EXTRA_VIRTUAL_PAD, settings.showVirtualPad)
-                                        putExtra(EmulationActivity.EXTRA_PAD_OPACITY, settings.padOpacity)
-                                        putExtra(EmulationActivity.EXTRA_PAD_SCALE, settings.padScale)
-                                        putExtra(EmulationActivity.EXTRA_HAPTIC, settings.hapticFeedback)
+                                    if (!uiState.engineStatus.biosReady && !settings.allowHleFallback) {
+                                        pendingLaunchWithoutBios = game
+                                    } else {
+                                        launchGame(game)
                                     }
-                                    ctx.startActivity(intent)
                                 },
                                 onDelete = viewModel::deleteGame,
                                 onMigrateGame = viewModel::migrateGame,
@@ -456,10 +500,14 @@ private fun LauncherScreen(
                                 settings = settings,
                                 deviceProfile = uiState.deviceProfile,
                                 savesUsageKb = uiState.savesUsageKb,
+                                shaderCacheKb = uiState.shaderCacheKb,
                                 onSave = viewModel::saveSettings,
                                 onApplyPreset = viewModel::applyGraphicsPreset,
+                                onApplyColorPreset = viewModel::applyColorPreset,
+                                onResetColor = viewModel::resetColorSettings,
                                 onAutoOptimize = viewModel::autoOptimizeForDevice,
-                                onClearSaveStates = viewModel::clearAllSaveStates
+                                onClearSaveStates = viewModel::clearAllSaveStates,
+                                onClearShaderCache = viewModel::clearShaderCache
                             )
                             2 -> DriversTab(
                                 uiState = uiState,
@@ -478,6 +526,53 @@ private fun LauncherScreen(
                     }
                 }
             }
+        }
+
+        pendingLaunchWithoutBios?.let { game ->
+            AlertDialog(
+                onDismissRequest = { pendingLaunchWithoutBios = null },
+                containerColor = GothamSurfaceElevated,
+                title = {
+                    Text(
+                        text = "BIOS PS2 Belum Terpasang",
+                        color = GothamGold,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Tanpa dump BIOS PS2 asli (.bin ~4 MB), core PCEE2 tidak bisa berjalan sehingga aplikasi terpaksa memakai cadangan PLAY! HLE yang rentan bug warna & FPS rendah di LEGO Batman. Pasang BIOS PS2 milikmu untuk hasil optimal.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GothamTextSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingLaunchWithoutBios = null
+                            biosPicker.launch(arrayOf("*/*"))
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = GothamGold,
+                            contentColor = GothamNavy
+                        ),
+                        modifier = Modifier.testTag("bios_gate_add_button")
+                    ) {
+                        Text("Tambah BIOS PS2")
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(
+                        onClick = {
+                            pendingLaunchWithoutBios = null
+                            launchGame(game)
+                        },
+                        modifier = Modifier.testTag("bios_gate_hle_button")
+                    ) {
+                        Text("Tetap Uji via PLAY! HLE", color = StatusWarning)
+                    }
+                }
+            )
         }
     }
 }

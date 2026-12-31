@@ -38,6 +38,8 @@ extern "C" {
 #define RETRO_DEVICE_ID_ANALOG_X         0
 #define RETRO_DEVICE_ID_ANALOG_Y         1
 
+#define RETRO_ENVIRONMENT_EXPERIMENTAL 0x10000
+
 #define RETRO_ENVIRONMENT_GET_OVERSCAN 2
 #define RETRO_ENVIRONMENT_GET_CAN_DUPE 3
 #define RETRO_ENVIRONMENT_SET_MESSAGE 6
@@ -58,13 +60,19 @@ extern "C" {
 #define RETRO_ENVIRONMENT_SET_GEOMETRY 37
 #define RETRO_ENVIRONMENT_GET_USERNAME 38
 #define RETRO_ENVIRONMENT_GET_LANGUAGE 39
+#define RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE (41 | RETRO_ENVIRONMENT_EXPERIMENTAL)
+#define RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE (43 | RETRO_ENVIRONMENT_EXPERIMENTAL)
 #define RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE 47
 #define RETRO_ENVIRONMENT_GET_INPUT_BITMASKS 51
 #define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION 52
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS 53
 #define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL 54
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY 55
 #define RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER 56
 #define RETRO_ENVIRONMENT_GET_FASTFORWARDING 66
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2 67
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL 68
+#define RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK 69
 
 #define RETRO_LANGUAGE_ENGLISH 0
 
@@ -83,7 +91,33 @@ enum retro_hw_context_type {
     RETRO_HW_CONTEXT_OPENGL_CORE      = 3,
     RETRO_HW_CONTEXT_OPENGLES3        = 4,
     RETRO_HW_CONTEXT_OPENGLES_VERSION = 5,
-    RETRO_HW_CONTEXT_VULKAN           = 6
+    RETRO_HW_CONTEXT_VULKAN           = 6,
+    RETRO_HW_CONTEXT_DUMMY            = INT32_MAX
+};
+
+enum retro_hw_render_interface_type {
+    RETRO_HW_RENDER_INTERFACE_VULKAN      = 0,
+    RETRO_HW_RENDER_INTERFACE_D3D9        = 1,
+    RETRO_HW_RENDER_INTERFACE_D3D10       = 2,
+    RETRO_HW_RENDER_INTERFACE_D3D11       = 3,
+    RETRO_HW_RENDER_INTERFACE_D3D12       = 4,
+    RETRO_HW_RENDER_INTERFACE_GSKIT_PS2   = 5,
+    RETRO_HW_RENDER_INTERFACE_DUMMY       = INT32_MAX
+};
+
+struct retro_hw_render_interface {
+    enum retro_hw_render_interface_type interface_type;
+    unsigned interface_version;
+};
+
+enum retro_hw_render_context_negotiation_interface_type {
+    RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN = 0,
+    RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_DUMMY  = INT32_MAX
+};
+
+struct retro_hw_render_context_negotiation_interface {
+    enum retro_hw_render_context_negotiation_interface_type interface_type;
+    unsigned interface_version;
 };
 
 enum retro_log_level {
@@ -144,6 +178,43 @@ struct retro_core_option_definition {
 struct retro_core_options_intl {
     struct retro_core_option_definition *us;
     struct retro_core_option_definition *local;
+};
+
+struct retro_core_option_v2_category {
+    const char *key;
+    const char *desc;
+    const char *info;
+};
+
+struct retro_core_option_v2_definition {
+    const char *key;
+    const char *desc;
+    const char *desc_categorized;
+    const char *info;
+    const char *info_categorized;
+    const char *category_key;
+    struct retro_core_option_value values[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+    const char *default_value;
+};
+
+struct retro_core_options_v2 {
+    struct retro_core_option_v2_category *categories;
+    struct retro_core_option_v2_definition *definitions;
+};
+
+struct retro_core_options_v2_intl {
+    struct retro_core_options_v2 *us;
+    struct retro_core_options_v2 *local;
+};
+
+struct retro_core_option_display {
+    const char *key;
+    bool visible;
+};
+
+typedef bool (*retro_core_options_update_display_callback_t)(void);
+struct retro_core_options_update_display_callback {
+    retro_core_options_update_display_callback_t callback;
 };
 
 struct retro_game_info {

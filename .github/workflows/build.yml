@@ -185,11 +185,33 @@ jobs:
           echo "Bundled ARM64 cores:"
           ls -lh app/src/main/jniLibs/arm64-v8a/ || true
 
-      - name: Download PCSX2 / LRPS2 System Assets
+      - name: Sync Upstream libretro_vulkan.h Header (with fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="app/src/main/cpp/libretro_vulkan.h"
+          if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+            "https://raw.githubusercontent.com/libretro/libretro-common/master/include/libretro_vulkan.h" \
+            -o "${TARGET}.upstream"; then
+            if grep -q "retro_hw_render_interface_vulkan" "${TARGET}.upstream" && \
+               grep -q "retro_hw_render_context_negotiation_interface_vulkan" "${TARGET}.upstream"; then
+              mv "${TARGET}.upstream" "$TARGET"
+              echo "Updated $TARGET from upstream libretro-common"
+            else
+              echo "::warning::Downloaded libretro_vulkan.h failed sanity check; keeping bundled copy"
+              rm -f "${TARGET}.upstream"
+            fi
+          else
+            echo "::warning::Failed to download upstream libretro_vulkan.h; keeping bundled copy"
+            rm -f "${TARGET}.upstream"
+          fi
+
+      - name: Download PCSX2 / LRPS2 System Assets & Fresh GameIndex.yaml
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/assets/system/pcsx2/bios
+          mkdir -p app/src/main/assets/system/pcsx2/resources
 
           rm -rf tmp_assets lrps2_assets.zip
           echo "Downloading LRPS2.zip system resources..."
@@ -217,6 +239,24 @@ jobs:
             echo "::warning::Failed to download LRPS2.zip system assets"
           fi
           rm -rf tmp_assets lrps2_assets.zip
+
+          echo "Fetching fresh GameIndex.yaml from PCSX2/pcsx2..."
+          if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 90 \
+            "https://raw.githubusercontent.com/PCSX2/pcsx2/master/bin/resources/GameIndex.yaml" \
+            -o "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp"; then
+            gi_size="$(wc -c < app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp | tr -d ' ')"
+            if [ "$gi_size" -ge 100000 ] && grep -q "SLUS-21785" "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp"; then
+              mv "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp" \
+                 "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml"
+              ls -lh app/src/main/assets/system/pcsx2/resources/GameIndex.yaml
+            else
+              echo "::warning::Fresh GameIndex.yaml check failed (${gi_size} bytes); keeping LRPS2 fallback"
+              rm -f "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp"
+            fi
+          else
+            echo "::warning::Failed to fetch fresh GameIndex.yaml; keeping LRPS2 fallback"
+            rm -f "app/src/main/assets/system/pcsx2/resources/GameIndex.yaml.tmp"
+          fi
 
       - name: Generate Debug Keystore for CI Signing
         shell: bash
@@ -292,6 +332,18 @@ jobs:
             exit 1
           fi
           grep "lib/arm64-v8a/" <<< "$APK_CONTENTS" || true
+
+          rm -rf tmp_verify_so && mkdir -p tmp_verify_so
+          unzip -oq "$DEST_APK" "lib/arm64-v8a/libretrobridge.so" -d tmp_verify_so
+          SO_PATH="tmp_verify_so/lib/arm64-v8a/libretrobridge.so"
+          if command -v readelf >/dev/null 2>&1; then
+            if ! readelf -Ws "$SO_PATH" | grep -q "onVulkanSurfaceCreated"; then
+              echo "::error::Missing Vulkan JNI export onVulkanSurfaceCreated in libretrobridge.so"
+              exit 1
+            fi
+            echo "Verified Vulkan JNI export onVulkanSurfaceCreated"
+          fi
+          rm -rf tmp_verify_so
 
       - name: Upload ARM64 PS2 APK
         uses: actions/upload-artifact@v4

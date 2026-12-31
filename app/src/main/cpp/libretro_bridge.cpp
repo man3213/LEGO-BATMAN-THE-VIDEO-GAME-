@@ -3,6 +3,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 #include "libretro.h"
+#include "vulkan_backend.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RetroBridgePS2", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "RetroBridgePS2", __VA_ARGS__)
@@ -460,8 +462,17 @@ namespace {
     std::atomic<int16_t> g_analog_ry{0};
     std::atomic<bool> g_game_loaded{false};
     std::atomic<bool> g_vars_updated{false};
+    std::atomic<bool> g_prefer_vulkan{true};
+    std::atomic<bool> g_vulkan_active{false};
+    ANativeWindow *g_vk_window = nullptr;
     std::atomic<int> g_aspect_mode{0};
     std::atomic<bool> g_linear_filter{true};
+    std::atomic<float> g_color_brightness{0.0f};
+    std::atomic<float> g_color_contrast{1.0f};
+    std::atomic<float> g_color_gamma{1.0f};
+    std::atomic<float> g_color_saturation{1.0f};
+    std::atomic<bool> g_color_expand_tv{false};
+    std::atomic<bool> g_color_swap_rb{false};
     std::atomic<int> g_fbo_max_w{1280};
     std::atomic<int> g_fbo_max_h{896};
     std::atomic<bool> g_fbo_resize_req{false};
@@ -471,6 +482,8 @@ namespace {
     std::atomic<int> g_screen_w{1280};
     std::atomic<int> g_screen_h{720};
     std::atomic<double> g_core_fps{59.94};
+    std::atomic<double> g_target_fps_override{0.0};
+    std::atomic<float> g_last_frame_ms{0.0f};
     std::atomic<float> g_core_aspect{0.0f};
     std::chrono::steady_clock::time_point g_next_frame_time{};
     bool g_pacer_initialized = false;
@@ -487,6 +500,7 @@ namespace {
     std::vector<uint8_t> g_sw_row_buf;
     GLuint g_program = 0, g_vbo = 0;
     GLint g_attr_pos = 0, g_attr_uv = 1, g_uni_tex = -1, g_uni_swap_rb = -1;
+    GLint g_uni_params0 = -1, g_uni_expand_tv = -1;
 
     float g_cached_u = -1.f, g_cached_v = -1.f;
     int g_cached_w = -1, g_cached_h = -1, g_cached_aspect = -1;
@@ -613,6 +627,25 @@ namespace {
                 g_allowed_values[key] = allowed;
                 resolve_variable(key, allowed, defVal);
                 LOGI("CoreOptV1 %s = '%s'", key.c_str(), g_vars[key].c_str());
+            }
+        }
+        g_vars_updated = true;
+    }
+
+    void parse_core_options_v2(const struct retro_core_options_v2 *v2) {
+        if (!v2 || !v2->definitions) return;
+        for (const struct retro_core_option_v2_definition *d = v2->definitions; d->key != nullptr; ++d) {
+            std::vector<std::string> allowed;
+            for (int i = 0; i < RETRO_NUM_CORE_OPTION_VALUES_MAX; ++i) {
+                if (!d->values[i].value) break;
+                allowed.emplace_back(d->values[i].value);
+            }
+            if (!allowed.empty()) {
+                std::string key(d->key);
+                std::string defVal = d->default_value ? std::string(d->default_value) : allowed[0];
+                g_allowed_values[key] = allowed;
+                resolve_variable(key, allowed, defVal);
+                LOGI("CoreOptV2 %s = '%s'", key.c_str(), g_vars[key].c_str());
             }
         }
         g_vars_updated = true;
@@ -802,9 +835,16 @@ namespace {
             "varying vec2 vUv;\n"
             "uniform sampler2D uTex;\n"
             "uniform float uSwapRB;\n"
+            "uniform float uExpandTv;\n"
+            "uniform vec4 uColorParams;\n"
             "void main() {\n"
-            "  vec4 c = texture2D(uTex, vUv);\n"
-            "  vec3 col = (uSwapRB > 0.5) ? c.bgr : c.rgb;\n"
+            "  vec3 col = texture2D(uTex, vUv).rgb;\n"
+            "  if (uSwapRB > 0.5) col = col.bgr;\n"
+            "  if (uExpandTv > 0.5) col = clamp((col - vec3(16.0/255.0)) * (255.0/219.0), 0.0, 1.0);\n"
+            "  col = clamp((col - 0.5) * uColorParams.y + 0.5 + uColorParams.x, 0.0, 1.0);\n"
+            "  col = pow(max(col, vec3(0.0)), vec3(1.0 / max(uColorParams.z, 0.25)));\n"
+            "  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
+            "  col = clamp(mix(vec3(luma), col, uColorParams.w), 0.0, 1.0);\n"
             "  gl_FragColor = vec4(col, 1.0);\n"
             "}\n";
 
@@ -837,6 +877,8 @@ namespace {
         g_attr_uv = 1;
         g_uni_tex = glGetUniformLocation(g_program, "uTex");
         g_uni_swap_rb = glGetUniformLocation(g_program, "uSwapRB");
+        g_uni_expand_tv = glGetUniformLocation(g_program, "uExpandTv");
+        g_uni_params0 = glGetUniformLocation(g_program, "uColorParams");
         glGenBuffers(1, &g_vbo);
 
         if (!ensure_fbo_size(g_fbo_max_w.load(), g_fbo_max_h.load())) {
@@ -892,7 +934,7 @@ namespace {
                 if (data) *static_cast<unsigned*>(data) = RETRO_LANGUAGE_ENGLISH;
                 return true;
             case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-                if (data) *static_cast<unsigned*>(data) = 1; // Enable structured V1 core options for PCEE2/PCSX2
+                if (data) *static_cast<unsigned*>(data) = 2; // Enable Core Options V2 for modern PCEE2/PCSX2
                 return true;
             case RETRO_ENVIRONMENT_SET_VARIABLES:
                 parse_set_variables(static_cast<const struct retro_variable*>(data));
@@ -905,6 +947,17 @@ namespace {
                 if (intl && intl->us) parse_core_options_v1(intl->us);
                 return true;
             }
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+                parse_core_options_v2(static_cast<const struct retro_core_options_v2*>(data));
+                return true;
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: {
+                auto *intl = static_cast<const struct retro_core_options_v2_intl*>(data);
+                if (intl && intl->us) parse_core_options_v2(intl->us);
+                return true;
+            }
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
+            case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK:
+                return true;
             case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
                 if (data) *static_cast<bool*>(data) = g_vars_updated.exchange(false);
                 return true;
@@ -920,14 +973,46 @@ namespace {
             }
             case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
                 if (data) {
-                    *static_cast<unsigned*>(data) = g_is_gles3 ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGLES2;
+                    if (g_prefer_vulkan.load(std::memory_order_relaxed) && retrovk::is_vulkan_loader_available()) {
+                        *static_cast<unsigned*>(data) = RETRO_HW_CONTEXT_VULKAN;
+                    } else {
+                        *static_cast<unsigned*>(data) = g_is_gles3 ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGLES2;
+                    }
                     return true;
                 }
                 return false;
+            case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE: {
+                auto *neg = static_cast<const struct retro_hw_render_context_negotiation_interface*>(data);
+                if (g_prefer_vulkan.load(std::memory_order_relaxed)) {
+                    retrovk::set_negotiation_interface(neg);
+                    return true;
+                }
+                return false;
+            }
+            case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE: {
+                if (data && g_vulkan_active.load(std::memory_order_relaxed)) {
+                    auto *vkIface = retrovk::get_render_interface();
+                    if (vkIface) {
+                        *static_cast<const struct retro_hw_render_interface**>(data) =
+                            reinterpret_cast<const struct retro_hw_render_interface*>(vkIface);
+                        return true;
+                    }
+                }
+                return false;
+            }
             case RETRO_ENVIRONMENT_SET_HW_RENDER: {
                 auto *cb = static_cast<struct retro_hw_render_callback*>(data);
                 if (!cb) return false;
-                if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) return false;
+                if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) {
+                    if (!g_prefer_vulkan.load(std::memory_order_relaxed) || !retrovk::is_vulkan_loader_available()) {
+                        return false;
+                    }
+                    cb->get_current_framebuffer = nullptr;
+                    cb->get_proc_address = nullptr;
+                    g_hw_render = *cb;
+                    LOGI("HW render negotiated: VULKAN ver=%u.%u", cb->version_major, cb->version_minor);
+                    return true;
+                }
                 if (!g_is_gles3 && cb->context_type == RETRO_HW_CONTEXT_OPENGLES3) return false;
                 cb->get_current_framebuffer = get_current_fb;
                 cb->get_proc_address = get_proc_addr;
@@ -1068,7 +1153,18 @@ namespace {
         g_cached_tex = tex;
         g_cached_filter = lin;
         if (g_uni_tex >= 0) glUniform1i(g_uni_tex, 0);
-        if (g_uni_swap_rb >= 0) glUniform1f(g_uni_swap_rb, swapRB ? 1.0f : 0.0f);
+        const bool finalSwapRB = swapRB != g_color_swap_rb.load(std::memory_order_relaxed);
+        if (g_uni_swap_rb >= 0) glUniform1f(g_uni_swap_rb, finalSwapRB ? 1.0f : 0.0f);
+        if (g_uni_expand_tv >= 0) {
+            glUniform1f(g_uni_expand_tv, g_color_expand_tv.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
+        }
+        if (g_uni_params0 >= 0) {
+            glUniform4f(g_uni_params0,
+                        g_color_brightness.load(std::memory_order_relaxed),
+                        g_color_contrast.load(std::memory_order_relaxed),
+                        g_color_gamma.load(std::memory_order_relaxed),
+                        g_color_saturation.load(std::memory_order_relaxed));
+        }
 
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         if (sw != g_cached_w || sh != g_cached_h ||
@@ -1146,6 +1242,23 @@ namespace {
         if (width == 0 || height == 0) return;
 
         if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+            if (g_vulkan_active.load(std::memory_order_relaxed)) {
+                retrovk::ColorParams cp;
+                cp.brightness = g_color_brightness.load(std::memory_order_relaxed);
+                cp.contrast = g_color_contrast.load(std::memory_order_relaxed);
+                cp.gamma = g_color_gamma.load(std::memory_order_relaxed);
+                cp.saturation = g_color_saturation.load(std::memory_order_relaxed);
+                cp.expandTvRange = g_color_expand_tv.load(std::memory_order_relaxed);
+                cp.swapRedBlue = g_color_swap_rb.load(std::memory_order_relaxed);
+                retrovk::present_frame(
+                    width, height,
+                    g_aspect_mode.load(std::memory_order_relaxed),
+                    g_core_aspect.load(std::memory_order_relaxed),
+                    g_linear_filter.load(std::memory_order_relaxed),
+                    g_hw_render.bottom_left_origin,
+                    cp);
+                return;
+            }
             float uMax = static_cast<float>(width) / static_cast<float>(g_active_fbo_w);
             float vMax = static_cast<float>(height) / static_cast<float>(g_active_fbo_h);
             if (uMax > 1.0f) uMax = 1.0f;
@@ -1157,6 +1270,9 @@ namespace {
                 g_fbo_resize_req.store(true, std::memory_order_release);
             }
             draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin, false);
+            return;
+        }
+        if (g_vulkan_active.load(std::memory_order_relaxed)) {
             return;
         }
 
@@ -1317,11 +1433,20 @@ namespace {
         g_pacer_initialized = false;
         g_fbo_resize_req = false;
         close_audio();
-        if (g_hw_render.context_destroy && eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        const bool wasVk = g_vulkan_active.exchange(false);
+        if (g_hw_render.context_destroy && (wasVk || eglGetCurrentContext() != EGL_NO_CONTEXT)) {
             g_hw_render.context_destroy();
         }
         if (p_retro_unload_game) p_retro_unload_game();
         if (p_retro_deinit) p_retro_deinit();
+        if (wasVk || retrovk::is_ready()) {
+            retrovk::destroy_context(false);
+        }
+        retrovk::clear_negotiation_interface();
+        if (g_vk_window) {
+            ANativeWindow_release(g_vk_window);
+            g_vk_window = nullptr;
+        }
         destroy_gl_resources();
         if (g_core_handle) {
             dlclose(g_core_handle);
@@ -1342,6 +1467,50 @@ namespace {
         g_last_swap_rb = false;
         g_core_aspect = 0.0f;
         g_core_fps = 59.94;
+        g_last_frame_ms = 0.0f;
+    }
+
+    bool load_core_and_symbols(const char *errPrefix) {
+        g_core_handle = dlopen(g_core_path.c_str(), RTLD_LAZY);
+        if (!g_core_handle) {
+            g_last_error = std::string(errPrefix) + (dlerror() ? dlerror() : "unknown");
+            LOGE("%s", g_last_error.c_str());
+            return false;
+        }
+        p_retro_init = (void(*)())dlsym(g_core_handle, "retro_init");
+        p_retro_deinit = (void(*)())dlsym(g_core_handle, "retro_deinit");
+        p_retro_reset = (void(*)())dlsym(g_core_handle, "retro_reset");
+        p_retro_set_environment = (void(*)(retro_environment_t))dlsym(g_core_handle, "retro_set_environment");
+        p_retro_set_video_refresh = (void(*)(retro_video_refresh_t))dlsym(g_core_handle, "retro_set_video_refresh");
+        p_retro_set_audio_sample = (void(*)(retro_audio_sample_t))dlsym(g_core_handle, "retro_set_audio_sample");
+        p_retro_set_audio_sample_batch = (void(*)(retro_audio_sample_batch_t))dlsym(g_core_handle, "retro_set_audio_sample_batch");
+        p_retro_set_input_poll = (void(*)(retro_input_poll_t))dlsym(g_core_handle, "retro_set_input_poll");
+        p_retro_set_input_state = (void(*)(retro_input_state_t))dlsym(g_core_handle, "retro_set_input_state");
+        p_retro_get_system_av_info = (void(*)(struct retro_system_av_info*))dlsym(g_core_handle, "retro_get_system_av_info");
+        p_retro_load_game = (bool(*)(const struct retro_game_info*))dlsym(g_core_handle, "retro_load_game");
+        p_retro_unload_game = (void(*)())dlsym(g_core_handle, "retro_unload_game");
+        p_retro_run = (void(*)())dlsym(g_core_handle, "retro_run");
+        p_retro_serialize_size = (size_t(*)())dlsym(g_core_handle, "retro_serialize_size");
+        p_retro_serialize = (bool(*)(void*, size_t))dlsym(g_core_handle, "retro_serialize");
+        p_retro_unserialize = (bool(*)(const void*, size_t))dlsym(g_core_handle, "retro_unserialize");
+
+        if (!p_retro_init || !p_retro_set_environment || !p_retro_set_video_refresh ||
+            !p_retro_set_audio_sample || !p_retro_set_audio_sample_batch ||
+            !p_retro_set_input_poll || !p_retro_set_input_state ||
+            !p_retro_load_game || !p_retro_run) {
+            g_last_error = "Simbol Libretro tidak lengkap di core PS2.";
+            LOGE("%s", g_last_error.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    double get_effective_target_fps() {
+        const double overrideFps = g_target_fps_override.load(std::memory_order_relaxed);
+        const double raw = (overrideFps >= 24.0 && overrideFps <= 60.0)
+            ? overrideFps
+            : g_core_fps.load(std::memory_order_relaxed);
+        return std::clamp(raw, 24.0, 60.0);
     }
 }
 
@@ -1407,6 +1576,47 @@ RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
         }
         g_vars_updated = true;
     }
+}
+
+RETRO_JNI(void, setPreferredBackend)(JNIEnv*, jobject, jboolean preferVulkan) {
+    g_prefer_vulkan.store(preferVulkan, std::memory_order_relaxed);
+}
+
+RETRO_JNI(void, setTargetFpsOverride)(JNIEnv*, jobject, jdouble targetHz) {
+    g_target_fps_override.store(targetHz, std::memory_order_relaxed);
+    g_pacer_initialized = false;
+}
+
+RETRO_JNI(void, updateColorOptions)(
+        JNIEnv*, jobject, jfloat brightness, jfloat contrast, jfloat gamma,
+        jfloat saturation, jboolean expandTvRange, jboolean swapRedBlue) {
+    g_color_brightness.store(std::clamp(brightness, -0.35f, 0.35f), std::memory_order_relaxed);
+    g_color_contrast.store(std::clamp(contrast, 0.50f, 1.60f), std::memory_order_relaxed);
+    g_color_gamma.store(std::clamp(gamma, 0.65f, 1.60f), std::memory_order_relaxed);
+    g_color_saturation.store(std::clamp(saturation, 0.0f, 1.80f), std::memory_order_relaxed);
+    g_color_expand_tv.store(expandTvRange, std::memory_order_relaxed);
+    g_color_swap_rb.store(swapRedBlue, std::memory_order_relaxed);
+}
+
+RETRO_JNI(jboolean, isVulkanLoaderAvailable)(JNIEnv*, jobject) {
+    return retrovk::is_vulkan_loader_available() ? JNI_TRUE : JNI_FALSE;
+}
+
+RETRO_JNI(jstring, getActiveBackendName)(JNIEnv *env, jobject) {
+    const char *name = g_vulkan_active.load(std::memory_order_relaxed)
+        ? "VK"
+        : (g_is_gles3 ? "GL3" : "GL2");
+    return env->NewStringUTF(name);
+}
+
+RETRO_JNI(jfloat, getFrameTimeMs)(JNIEnv*, jobject) {
+    return g_last_frame_ms.load(std::memory_order_relaxed);
+}
+
+RETRO_JNI(jint, getAudioBufferMs)(JNIEnv*, jobject) {
+    const double rate = g_audio_sample_rate.load(std::memory_order_relaxed);
+    const size_t avail = ring_available_read();
+    return (rate > 1000.0) ? static_cast<jint>((static_cast<double>(avail) * 1000.0) / rate) : 0;
 }
 
 RETRO_JNI(jstring, getLastError)(JNIEnv *env, jobject) {
@@ -1538,10 +1748,9 @@ RETRO_JNI(jboolean, onDrawFrame)(JNIEnv*, jobject) {
         return JNI_FALSE;
     }
 
-    // Exact monotonic frame pacer locked to PS2 timing (59.94 NTSC / 50.00 PAL)
-    // Prevents 90/120/144 Hz Android screens from running PS2 at 2x speed and destroying audio!
+    // Exact monotonic frame pacer locked to PS2 native region timing (59.94 NTSC / 50.00 PAL)
     using clock = std::chrono::steady_clock;
-    const double fps = std::clamp(g_core_fps.load(std::memory_order_relaxed), 24.0, 60.0);
+    const double fps = get_effective_target_fps();
     const auto framePeriod = std::chrono::duration_cast<clock::duration>(
         std::chrono::duration<double>(1.0 / fps));
     const auto now = clock::now();
@@ -1550,14 +1759,12 @@ RETRO_JNI(jboolean, onDrawFrame)(JNIEnv*, jobject) {
         g_next_frame_time = now + framePeriod;
         g_pacer_initialized = true;
     } else if (now + std::chrono::milliseconds(1) < g_next_frame_time) {
-        // Early display refresh (e.g. 120 Hz): re-present cached frame with zero emulation cost
         if (g_has_valid_frame && g_cached_tex != 0) {
             draw_textured_quad(g_cached_tex, g_last_u_max, g_last_v_max, g_last_flip, g_last_swap_rb);
         }
         return JNI_FALSE;
     } else {
         g_next_frame_time += framePeriod;
-        // If we fell behind by more than 2 frames, resync deadline instead of spiralling at turbo speed
         if (now > g_next_frame_time + framePeriod * 2) {
             g_next_frame_time = now + framePeriod;
         }
@@ -1572,9 +1779,178 @@ RETRO_JNI(jboolean, onDrawFrame)(JNIEnv*, jobject) {
                         g_fbo_req_h.load(std::memory_order_relaxed));
     }
 
+    const auto t0 = clock::now();
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     p_retro_run();
+    const float ms = std::chrono::duration<float, std::milli>(clock::now() - t0).count();
+    g_last_frame_ms.store(ms, std::memory_order_relaxed);
     return JNI_TRUE;
+}
+
+RETRO_JNI(jboolean, onVulkanSurfaceCreated)(JNIEnv *env, jobject, jobject surfaceObj, jint width, jint height) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!surfaceObj) {
+        g_last_error = "Android Surface Vulkan tidak valid.";
+        return JNI_FALSE;
+    }
+    if (!g_prefer_vulkan.load(std::memory_order_relaxed) || !retrovk::is_vulkan_loader_available()) {
+        g_last_error = "Driver Vulkan tidak tersedia di perangkat ini.";
+        return JNI_FALSE;
+    }
+
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surfaceObj);
+    if (!win) {
+        g_last_error = "Gagal memperoleh ANativeWindow untuk Vulkan.";
+        return JNI_FALSE;
+    }
+
+    // Resume after backgrounding while keeping core loaded
+    if (g_game_loaded.load() && g_core_handle != nullptr && g_vulkan_active.load()) {
+        if (g_vk_window) ANativeWindow_release(g_vk_window);
+        g_vk_window = win;
+        g_screen_w.store(width, std::memory_order_relaxed);
+        g_screen_h.store(height, std::memory_order_relaxed);
+        std::string err;
+        if (!retrovk::init_context(g_vk_window, width, height, err)) {
+            g_last_error = err;
+            return JNI_FALSE;
+        }
+        if (g_hw_render.context_reset) g_hw_render.context_reset();
+        g_pacer_initialized = false;
+        return JNI_TRUE;
+    }
+
+    shutdown_locked();
+    g_vk_window = win;
+    g_screen_w.store(width, std::memory_order_relaxed);
+    g_screen_h.store(height, std::memory_order_relaxed);
+
+    if (g_core_path.empty() || g_game_path.empty()) {
+        g_last_error = "Path core PS2 atau file game kosong.";
+        shutdown_locked();
+        return JNI_FALSE;
+    }
+
+    if (!load_core_and_symbols("dlopen core PS2 gagal: ")) {
+        shutdown_locked();
+        return JNI_FALSE;
+    }
+
+    p_retro_set_environment(env_cb);
+    p_retro_set_video_refresh(video_cb);
+    p_retro_set_audio_sample(audio_sample_cb);
+    p_retro_set_audio_sample_batch(audio_batch_cb);
+    p_retro_set_input_poll(input_poll_cb);
+    p_retro_set_input_state(input_state_cb);
+
+    p_retro_init();
+
+    struct retro_game_info info = {};
+    info.path = g_game_path.c_str();
+    if (!p_retro_load_game(&info)) {
+        g_last_error = "Gagal memuat game PS2 pada mode Vulkan (periksa BIOS PS2).";
+        shutdown_locked();
+        return JNI_FALSE;
+    }
+
+    if (g_hw_render.context_type != RETRO_HW_CONTEXT_VULKAN) {
+        g_last_error = "Core PS2 tidak memilih konteks Vulkan; beralih ke OpenGL ES 3.2.";
+        shutdown_locked();
+        return JNI_FALSE;
+    }
+
+    std::string vkErr;
+    if (!retrovk::init_context(g_vk_window, width, height, vkErr)) {
+        g_last_error = vkErr;
+        shutdown_locked();
+        return JNI_FALSE;
+    }
+    g_vulkan_active.store(true, std::memory_order_release);
+
+    double sampleRate = 48000.0;
+    if (p_retro_get_system_av_info) {
+        struct retro_system_av_info av = {};
+        p_retro_get_system_av_info(&av);
+        if (av.timing.sample_rate >= 16000.0 && av.timing.sample_rate <= 96000.0) {
+            sampleRate = av.timing.sample_rate;
+        }
+        apply_av_info(&av, false);
+    }
+    init_audio(sampleRate);
+
+    if (g_hw_render.context_reset) {
+        g_hw_render.context_reset();
+    }
+    g_pacer_initialized = false;
+    g_game_loaded = true;
+    LOGI("Vulkan zero-copy PS2 session started successfully");
+    return JNI_TRUE;
+}
+
+RETRO_JNI(void, onVulkanSurfaceChanged)(JNIEnv *env, jobject, jobject surfaceObj, jint width, jint height) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_screen_w.store(width, std::memory_order_relaxed);
+    g_screen_h.store(height, std::memory_order_relaxed);
+    if (surfaceObj && g_vulkan_active.load()) {
+        ANativeWindow *newWin = ANativeWindow_fromSurface(env, surfaceObj);
+        if (newWin) {
+            if (g_vk_window && g_vk_window != newWin) {
+                ANativeWindow_release(g_vk_window);
+            }
+            g_vk_window = newWin;
+            retrovk::resize_swapchain(g_vk_window, width, height);
+        }
+    }
+}
+
+RETRO_JNI(jboolean, onVulkanDrawFrame)(JNIEnv*, jobject) {
+    if (!g_game_loaded.load(std::memory_order_relaxed) || !g_vulkan_active.load(std::memory_order_relaxed) ||
+        !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
+        return JNI_FALSE;
+    }
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return JNI_FALSE;
+
+    using clock = std::chrono::steady_clock;
+    const double fps = get_effective_target_fps();
+    const auto framePeriod = std::chrono::duration_cast<clock::duration>(
+        std::chrono::duration<double>(1.0 / fps));
+    const auto now = clock::now();
+
+    if (!g_pacer_initialized) {
+        g_next_frame_time = now + framePeriod;
+        g_pacer_initialized = true;
+    } else if (now + std::chrono::milliseconds(1) < g_next_frame_time) {
+        return JNI_FALSE;
+    } else {
+        g_next_frame_time += framePeriod;
+        if (now > g_next_frame_time + framePeriod * 2) {
+            g_next_frame_time = now + framePeriod;
+        }
+    }
+
+    if (g_audio_reopen_req.exchange(false, std::memory_order_acq_rel)) {
+        init_audio(g_audio_sample_rate.load(std::memory_order_relaxed));
+    }
+
+    const auto t0 = clock::now();
+    retrovk::begin_frame();
+    p_retro_run();
+    const float ms = std::chrono::duration<float, std::milli>(clock::now() - t0).count();
+    g_last_frame_ms.store(ms, std::memory_order_relaxed);
+    return JNI_TRUE;
+}
+
+RETRO_JNI(void, onVulkanSurfaceDestroyed)(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_vulkan_active.load()) {
+        if (g_hw_render.context_destroy) g_hw_render.context_destroy();
+        retrovk::destroy_context(true);
+    }
+    if (g_vk_window) {
+        ANativeWindow_release(g_vk_window);
+        g_vk_window = nullptr;
+    }
 }
 
 RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {

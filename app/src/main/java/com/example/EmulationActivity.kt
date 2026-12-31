@@ -2,11 +2,16 @@ package com.example
 
 import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -18,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -29,9 +36,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -40,14 +50,19 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface as M3Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,15 +83,23 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.example.data.BlendingAccuracyMode
+import com.example.data.ColorPreset
 import com.example.data.DeviceProfileDetector
+import com.example.data.DeviceTier
+import com.example.data.HwDownloadMode
 import com.example.data.LauncherRepository
 import com.example.data.LegoBatmanCheck
 import com.example.data.LegoBatmanValidator
+import com.example.data.Ps2RegionDetector
+import com.example.data.RenderBackendMode
+import com.example.data.ThermalStateLabel
 import com.example.nativebridge.LibretroNative
 import com.example.ui.StatusPill
 import com.example.ui.VirtualPadOverlay
 import com.example.ui.theme.GothamGold
 import com.example.ui.theme.GothamGoldBorder
+import com.example.ui.theme.GothamGoldContainer
 import com.example.ui.theme.GothamMidnight
 import com.example.ui.theme.GothamNavy
 import com.example.ui.theme.GothamSurfaceElevated
@@ -84,10 +107,12 @@ import com.example.ui.theme.GothamTextMuted
 import com.example.ui.theme.GothamTextPrimary
 import com.example.ui.theme.GothamTextSecondary
 import com.example.ui.theme.LegoBatmanPs2Theme
+import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.egl.EGLDisplay
@@ -101,10 +126,15 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_GAME_PATH = "game_path"
         const val EXTRA_GAME_NAME = "game_name"
         const val EXTRA_GAME_TITLE = "game_title"
+        const val EXTRA_BACKEND_MODE = "backend_mode"
         const val EXTRA_RESOLUTION = "resolution"
         const val EXTRA_FRAMESKIP = "frameskip"
         const val EXTRA_ASPECT_MODE = "aspect_mode"
         const val EXTRA_RENDERING_MODE = "rendering_mode"
+        const val EXTRA_BLENDING_ACCURACY = "blending_accuracy"
+        const val EXTRA_HW_DOWNLOAD_MODE = "hw_download_mode"
+        const val EXTRA_AUTO_FLUSH = "auto_flush"
+        const val EXTRA_HALF_PIXEL_OFFSET = "half_pixel_offset"
         const val EXTRA_LINEAR_FILTER = "linear_filter"
         const val EXTRA_HW_TRANSFORM = "hw_transform"
         const val EXTRA_VERTEX_CACHE = "vertex_cache"
@@ -113,6 +143,18 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_LAZY_TEX_CACHE = "lazy_tex_cache"
         const val EXTRA_SW_SKINNING = "sw_skinning"
         const val EXTRA_CACHE_ISO = "cache_iso"
+        const val EXTRA_ENABLE_SHADER_CACHE = "enable_shader_cache"
+        const val EXTRA_SYNC_REFRESH_RATE = "sync_refresh_rate"
+        const val EXTRA_THERMAL_PROTECTION = "thermal_protection"
+        const val EXTRA_ALLOW_HLE_FALLBACK = "allow_hle_fallback"
+        const val EXTRA_BRIGHTNESS = "color_brightness"
+        const val EXTRA_CONTRAST = "color_contrast"
+        const val EXTRA_GAMMA = "color_gamma"
+        const val EXTRA_SATURATION = "color_saturation"
+        const val EXTRA_EXPAND_TV_RANGE = "color_expand_tv"
+        const val EXTRA_SWAP_RB = "color_swap_rb"
+        const val EXTRA_REGION_SERIAL = "region_serial"
+        const val EXTRA_REGION_VSYNC_HZ = "region_vsync_hz"
         const val EXTRA_DEVICE_TIER = "device_tier"
         const val EXTRA_ACTIVE_BIOS = "active_bios"
         const val EXTRA_SHOW_FPS = "show_fps"
@@ -121,19 +163,27 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_PAD_SCALE = "pad_scale"
         const val EXTRA_HAPTIC = "haptic_feedback"
         const val EXTRA_PREVIEW_MODE = "preview_mode"
+
+        private const val BACKEND_VULKAN = "VULKAN"
+        private const val BACKEND_GLES = "GLES"
     }
 
     private var glView: GLSurfaceView? = null
+    private var vulkanRunner: VulkanRenderRunner? = null
     private var engineRunning = false
+    private var activityPaused = false
     private var isMenuOpen = false
     private var analogL2Pressed = false
     private var analogR2Pressed = false
     private var onMenuToggleRequested: (() -> Unit)? = null
     private var onInputPreviewUpdate: ((String) -> Unit)? = null
+    private var onThermalChangedUi: ((ThermalStateLabel) -> Unit)? = null
+    private var thermalListener: Any? = null
 
     private var fpsFrameCount = 0
     private var fpsLastTimeNs = 0L
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -145,12 +195,33 @@ class EmulationActivity : ComponentActivity() {
         val gamePath = intent.getStringExtra(EXTRA_GAME_PATH) ?: ""
         val gameName = intent.getStringExtra(EXTRA_GAME_NAME) ?: "lego_batman_ps2.iso"
         val gameTitle = intent.getStringExtra(EXTRA_GAME_TITLE) ?: "LEGO Batman PS2"
+        val backendMode = intent.getStringExtra(EXTRA_BACKEND_MODE)?.let { name ->
+            RenderBackendMode.entries.firstOrNull { it.name == name }
+        } ?: RenderBackendMode.AUTO_VULKAN
         val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "640x448"
         val frameskip = intent.getStringExtra(EXTRA_FRAMESKIP) ?: "auto"
         val aspectMode = intent.getIntExtra(EXTRA_ASPECT_MODE, 0)
+        val blendingAccuracy = intent.getStringExtra(EXTRA_BLENDING_ACCURACY)?.let { name ->
+            BlendingAccuracyMode.entries.firstOrNull { it.name == name }
+        } ?: BlendingAccuracyMode.MEDIUM
+        val hwDownloadMode = intent.getStringExtra(EXTRA_HW_DOWNLOAD_MODE)?.let { name ->
+            HwDownloadMode.entries.firstOrNull { it.name == name }
+        } ?: HwDownloadMode.ACCURATE
+        val autoFlush = intent.getBooleanExtra(EXTRA_AUTO_FLUSH, true)
+        val halfPixelOffset = intent.getBooleanExtra(EXTRA_HALF_PIXEL_OFFSET, false)
         val linearFilter = intent.getBooleanExtra(EXTRA_LINEAR_FILTER, true)
         val hwTransform = intent.getBooleanExtra(EXTRA_HW_TRANSFORM, true)
+        val fastMemoryRequested = intent.getBooleanExtra(EXTRA_FAST_MEMORY, true)
         val disableSlowEffects = intent.getBooleanExtra(EXTRA_DISABLE_SLOW_EFFECTS, true)
+        val enableShaderCache = intent.getBooleanExtra(EXTRA_ENABLE_SHADER_CACHE, true)
+        val syncRefreshRate = intent.getBooleanExtra(EXTRA_SYNC_REFRESH_RATE, true)
+        val thermalProtection = intent.getBooleanExtra(EXTRA_THERMAL_PROTECTION, true)
+        val initBrightness = intent.getFloatExtra(EXTRA_BRIGHTNESS, 0.0f)
+        val initContrast = intent.getFloatExtra(EXTRA_CONTRAST, 1.0f)
+        val initGamma = intent.getFloatExtra(EXTRA_GAMMA, 1.0f)
+        val initSaturation = intent.getFloatExtra(EXTRA_SATURATION, 1.0f)
+        val initExpandTv = intent.getBooleanExtra(EXTRA_EXPAND_TV_RANGE, false)
+        val initSwapRB = intent.getBooleanExtra(EXTRA_SWAP_RB, false)
         val activeBios = intent.getStringExtra(EXTRA_ACTIVE_BIOS) ?: ""
         val initialShowFps = intent.getBooleanExtra(EXTRA_SHOW_FPS, true)
         val initialVirtualPad = intent.getBooleanExtra(EXTRA_VIRTUAL_PAD, true)
@@ -163,6 +234,10 @@ class EmulationActivity : ComponentActivity() {
         val hasBios = repo.hasValidMainBios()
         val coreFile = repo.resolveBestPs2Core(hasBios)
         val saveStateFile = repo.getSaveStateFile(gameName)
+        val regionProfile = Ps2RegionDetector.detectFromNameAndFile(gameName, gamePath.ifBlank { null })
+        val overrideHz = intent.getDoubleExtra(EXTRA_REGION_VSYNC_HZ, 0.0)
+        val targetVsyncHz = if (overrideHz in 45.0..65.0) overrideHz else regionProfile.region.targetVsyncHz
+        val regionSerial = intent.getStringExtra(EXTRA_REGION_SERIAL).orEmpty().ifBlank { regionProfile.serial }
 
         if (!previewMode && gamePath.isNotBlank() && File(gamePath).exists()) {
             val check = LegoBatmanValidator.validateFile(File(gamePath), gameName)
@@ -189,36 +264,64 @@ class EmulationActivity : ComponentActivity() {
             else -> "PS2"
         }
 
+        val (resW, resH) = parseResolution(resolution)
+        val fboW = resW.coerceAtLeast(640).coerceAtMost(deviceProfile.recommendedFboWidth.coerceAtLeast(640))
+        val fboH = resH.coerceAtLeast(512).coerceAtMost(deviceProfile.recommendedFboHeight.coerceAtLeast(512))
+        val upscaleInt = when {
+            resW >= 1920 -> 3
+            resW >= 1280 -> 2
+            else -> 1
+        }
+        val isLowTier = deviceProfile.tier == DeviceTier.LOW
+        val effectiveFastmem = fastMemoryRequested && deviceProfile.fastmemSafe
+        val biosToUse = activeBios.ifBlank {
+            repo.listBiosFiles().firstOrNull { it.isMainRom }?.name.orEmpty()
+        }
+
+        val vkLoaderReady = if (canRunNative) {
+            try {
+                LibretroNative.isVulkanLoaderAvailable()
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+        val wantsVulkan = hwTransform && when (backendMode) {
+            RenderBackendMode.FORCE_VULKAN -> true
+            RenderBackendMode.FORCE_GLES -> false
+            RenderBackendMode.AUTO_VULKAN -> deviceProfile.supportsVulkan11 && vkLoaderReady
+        }
+        val initialBackend = if (wantsVulkan) BACKEND_VULKAN else BACKEND_GLES
+
+        fun writeIniForBackend(useVulkan: Boolean) {
+            repo.writePs2IniConfig(
+                useVulkan = useVulkan,
+                upscaleMultiplier = upscaleInt,
+                aspectMode = aspectMode,
+                linearFilter = linearFilter,
+                hwTransform = hwTransform,
+                disableSlowEffects = disableSlowEffects,
+                isLowTier = isLowTier,
+                frameskip = frameskip,
+                biosFileName = biosToUse,
+                blendingAccuracy = blendingAccuracy,
+                hwDownloadMode = hwDownloadMode,
+                autoFlush = autoFlush,
+                halfPixelOffset = halfPixelOffset,
+                fastMemory = effectiveFastmem,
+                enableShaderCache = enableShaderCache,
+                enablePatches = true,
+                regionSerial = regionSerial
+            )
+        }
+
         if (canRunNative && coreFile != null) {
             try {
                 engineRunning = true
-                val (resW, resH) = parseResolution(resolution)
-                // Always reserve at least 640x512 so PAL/interlaced PS2 frames never clip
-                val fboW = resW.coerceAtLeast(640).coerceAtMost(deviceProfile.recommendedFboWidth.coerceAtLeast(640))
-                val fboH = resH.coerceAtLeast(512).coerceAtMost(deviceProfile.recommendedFboHeight.coerceAtLeast(512))
-                val upscaleInt = when {
-                    resW >= 1920 -> 3
-                    resW >= 1280 -> 2
-                    else -> 1
-                }
-                val isLowTier = deviceProfile.tier == com.example.data.DeviceTier.LOW
-                val biosToUse = activeBios.ifBlank {
-                    repo.listBiosFiles().firstOrNull { it.isMainRom }?.name.orEmpty()
-                }
+                writeIniForBackend(useVulkan = wantsVulkan)
 
-                // Write tuned ARM64 PCSX2.ini consumed by PCEE2 for MTVU, accurate blending, and AutoFlush
-                repo.writePs2IniConfig(
-                    upscaleMultiplier = upscaleInt,
-                    aspectMode = aspectMode,
-                    linearFilter = linearFilter,
-                    hwTransform = hwTransform,
-                    disableSlowEffects = disableSlowEffects,
-                    isLowTier = isLowTier,
-                    frameskip = frameskip,
-                    biosFileName = biosToUse
-                )
-
-                LibretroNative.setMaxFboSize(fboW, fboH)
+                // CRITICAL: call configure() FIRST so subsequent overrides aren't cleared by native state init
                 LibretroNative.configure(
                     corePath = coreFile.absolutePath,
                     gamePath = gamePath,
@@ -227,17 +330,38 @@ class EmulationActivity : ComponentActivity() {
                     aspectMode = aspectMode,
                     linearFilter = linearFilter
                 )
+                LibretroNative.setPreferredBackend(wantsVulkan)
+                LibretroNative.setTargetFpsOverride(targetVsyncHz)
+                LibretroNative.updateColorOptions(
+                    initBrightness,
+                    initContrast,
+                    initGamma,
+                    initSaturation,
+                    initExpandTv,
+                    initSwapRB
+                )
+                LibretroNative.setMaxFboSize(fboW, fboH)
 
                 val pcsx2ResMult = "${upscaleInt}x"
-                // Play! core only exposes 1x | 2x | 4x | 8x (3x does not exist in Play!)
+                // Play! core only exposes 1x | 2x | 4x | 8x
                 val playResMult = if (resW >= 1280) "2x" else "1x"
 
-                // Configure Play! (HLE ARM64 fallback) core options
+                // Play! (optional HLE fallback)
                 LibretroNative.setCoreVar("play_res_multi", playResMult)
                 LibretroNative.setCoreVar("play_bilinear_filtering", if (linearFilter) "enabled" else "disabled")
                 LibretroNative.setCoreVar("play_presentation_mode", "Fit Screen")
 
-                // Configure PCEE2 / PCSX2 ARM64 core options (fixes black alpha boxes & boosts MTVU speed)
+                // PCEE2 / PCSX2 ARM64 core options
+                val rendererName = when {
+                    !hwTransform -> "Software"
+                    wantsVulkan -> "Vulkan"
+                    else -> "OpenGL"
+                }
+                val effectiveBlendCore = if (isLowTier && disableSlowEffects && blendingAccuracy.iniValue > 1) {
+                    BlendingAccuracyMode.BASIC.coreValue
+                } else {
+                    blendingAccuracy.coreValue
+                }
                 if (biosToUse.isNotBlank()) {
                     LibretroNative.setCoreVar("pcsx2_bios", biosToUse)
                 }
@@ -245,10 +369,10 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("pcsx2_fast_boot", "enabled")
                 LibretroNative.setCoreVar("pcsx2_upscale_multiplier", pcsx2ResMult)
                 LibretroNative.setCoreVar("pcsx2_enable_hw_hacks", "enabled")
-                LibretroNative.setCoreVar("pcsx2_auto_flush", "enabled")
-                LibretroNative.setCoreVar("pcsx2_half_pixel_offset", "disabled")
+                LibretroNative.setCoreVar("pcsx2_auto_flush", if (autoFlush) "enabled" else "disabled")
+                LibretroNative.setCoreVar("pcsx2_half_pixel_offset", if (halfPixelOffset) "Normal (Vertex)" else "disabled")
                 LibretroNative.setCoreVar("pcsx2_mtvu", "enabled")
-                LibretroNative.setCoreVar("pcsx2_renderer", if (hwTransform) "OpenGL" else "Software")
+                LibretroNative.setCoreVar("pcsx2_renderer", rendererName)
                 LibretroNative.setCoreVar("pcsx2_bilinear_filtering", if (linearFilter) "bilinear" else "nearest")
                 LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (isLowTier && disableSlowEffects) "-1" else "0")
                 LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "2") "1" else "0")
@@ -257,10 +381,8 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("pcsx2_mipmap", "basic")
                 LibretroNative.setCoreVar("pcsx2_fxaa", "disabled")
                 LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
-                LibretroNative.setCoreVar(
-                    "pcsx2_blending_accuracy",
-                    if (isLowTier && disableSlowEffects) "basic" else "medium"
-                )
+                LibretroNative.setCoreVar("pcsx2_blending_accuracy", effectiveBlendCore)
+                LibretroNative.setCoreVar("pcsx2_hw_download_mode", hwDownloadMode.coreValue)
                 LibretroNative.setCoreVar("pcsx2_widescreen_hint", if (aspectMode == 0) "enabled" else "disabled")
             } catch (t: Throwable) {
                 engineRunning = false
@@ -272,14 +394,28 @@ class EmulationActivity : ComponentActivity() {
             }
         }
 
+        registerThermalListener()
+
         setContent {
             LegoBatmanPs2Theme {
                 var showPad by remember { mutableStateOf(initialVirtualPad) }
                 var showFps by remember { mutableStateOf(initialShowFps) }
                 var showMenu by remember { mutableStateOf(false) }
                 var currentFps by remember { mutableIntStateOf(0) }
+                var frameTimeMs by remember { mutableFloatStateOf(0f) }
+                var activeBackend by remember { mutableStateOf(initialBackend) }
+                var backendBadge by remember { mutableStateOf(if (initialBackend == BACKEND_VULKAN) "VK" else "GL${deviceProfile.glesMajor}") }
+                var thermalState by remember { mutableStateOf(deviceProfile.thermalState) }
+                var brightness by remember { mutableFloatStateOf(initBrightness) }
+                var contrast by remember { mutableFloatStateOf(initContrast) }
+                var gamma by remember { mutableFloatStateOf(initGamma) }
+                var saturation by remember { mutableFloatStateOf(initSaturation) }
+                var expandTv by remember { mutableStateOf(initExpandTv) }
+                var swapRB by remember { mutableStateOf(initSwapRB) }
+                var activeColorPreset by remember { mutableStateOf(ColorPreset.CUSTOM) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol atau analog untuk menguji") }
 
+                onThermalChangedUi = { thermalState = it }
                 onMenuToggleRequested = {
                     val next = !showMenu
                     showMenu = next
@@ -288,27 +424,77 @@ class EmulationActivity : ComponentActivity() {
                 }
                 onInputPreviewUpdate = { label -> lastInputLabel = label }
 
+                fun pushLiveColor(b: Float, c: Float, g: Float, s: Float, tv: Boolean, rb: Boolean) {
+                    if (engineRunning) {
+                        LibretroNative.updateColorOptions(b, c, g, s, tv, rb)
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.Black)
                 ) {
                     if (canRunNative && engineRunning) {
-                        EmulationSurface(
-                            glesMajor = deviceProfile.glesMajor,
-                            onViewCreated = { glView = it },
-                            onFpsMeasured = { measured ->
-                                if (showFps) currentFps = measured
-                            },
-                            onFatalError = { err ->
-                                Toast.makeText(
-                                    this@EmulationActivity,
-                                    if (err.isNotBlank()) err else "Gagal memuat game PS2!",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                                finish()
-                            }
-                        )
+                        if (activeBackend == BACKEND_VULKAN) {
+                            VulkanEmulationSurface(
+                                targetVsyncHz = targetVsyncHz,
+                                syncRefreshRate = syncRefreshRate,
+                                onFpsMeasured = { measured, ft ->
+                                    if (showFps) currentFps = measured
+                                    frameTimeMs = ft
+                                    val liveName = try { LibretroNative.getActiveBackendName() } catch (_: Throwable) { "" }
+                                    if (liveName.isNotBlank()) backendBadge = liveName
+                                },
+                                onVulkanFailed = { err ->
+                                    if (backendMode == RenderBackendMode.AUTO_VULKAN) {
+                                        writeIniForBackend(useVulkan = false)
+                                        try {
+                                            LibretroNative.setPreferredBackend(false)
+                                            LibretroNative.setCoreVar("pcsx2_renderer", if (hwTransform) "OpenGL" else "Software")
+                                        } catch (_: Throwable) {
+                                        }
+                                        vulkanRunner?.stop()
+                                        vulkanRunner = null
+                                        activeBackend = BACKEND_GLES
+                                        backendBadge = "GL${deviceProfile.glesMajor}"
+                                        Toast.makeText(
+                                            this@EmulationActivity,
+                                            "Vulkan tidak aktif pada core/driver ini — beralih otomatis ke OpenGL ES ${deviceProfile.glesVersion}.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } else {
+                                        Toast.makeText(
+                                            this@EmulationActivity,
+                                            if (err.isNotBlank()) "$err (ubah backend ke Auto / GLES 3.2)" else "Gagal inisialisasi Vulkan zero-copy. Pilih Auto atau OpenGL ES 3.2.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        finish()
+                                    }
+                                }
+                            )
+                        } else {
+                            EmulationSurface(
+                                glesMajor = deviceProfile.glesMajor,
+                                targetVsyncHz = targetVsyncHz,
+                                syncRefreshRate = syncRefreshRate,
+                                onViewCreated = { glView = it },
+                                onFpsMeasured = { measured, ft ->
+                                    if (showFps) currentFps = measured
+                                    frameTimeMs = ft
+                                    val liveName = try { LibretroNative.getActiveBackendName() } catch (_: Throwable) { "" }
+                                    if (liveName.isNotBlank()) backendBadge = liveName
+                                },
+                                onFatalError = { err ->
+                                    Toast.makeText(
+                                        this@EmulationActivity,
+                                        if (err.isNotBlank()) err else "Gagal memuat game PS2!",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    finish()
+                                }
+                            )
+                        }
                     } else {
                         Image(
                             painter = painterResource(R.drawable.img_bg_launcher),
@@ -393,24 +579,43 @@ class EmulationActivity : ComponentActivity() {
                             .windowInsetsPadding(WindowInsets.safeDrawing)
                             .padding(top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (showFps && engineRunning) {
-                            val badgeText = if (coreLabel.isNotEmpty()) "$currentFps FPS • $coreLabel" else "$currentFps FPS"
-                            Surface(
+                            val fpsGoodThreshold = if (regionProfile.isPal) 40 else 45
+                            val parts = buildList {
+                                add("$currentFps FPS")
+                                add(regionProfile.region.shortLabel)
+                                if (coreLabel.isNotEmpty()) add(coreLabel)
+                                add(backendBadge)
+                            }
+                            M3Surface(
                                 shape = RoundedCornerShape(50),
-                                color = GothamMidnight.copy(alpha = 0.72f),
+                                color = GothamMidnight.copy(alpha = 0.76f),
                                 border = BorderStroke(
                                     1.dp,
                                     if (coreLabel == "PLAY! HLE") StatusWarning else GothamGoldBorder
                                 )
                             ) {
-                                Text(
-                                    text = badgeText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (currentFps >= 50) StatusSuccess else GothamGold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = parts.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (currentFps >= fpsGoodThreshold) StatusSuccess else GothamGold
+                                    )
+                                    if (thermalProtection && thermalState.isHot) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.LocalFireDepartment,
+                                            contentDescription = "Perangkat panas",
+                                            tint = StatusError,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                         IconButton(
@@ -420,7 +625,7 @@ class EmulationActivity : ComponentActivity() {
                                 showMenu = true
                             },
                             modifier = Modifier
-                                .background(GothamMidnight.copy(alpha = 0.72f), RoundedCornerShape(50))
+                                .background(GothamMidnight.copy(alpha = 0.76f), RoundedCornerShape(50))
                                 .testTag("emulation_menu_button")
                         ) {
                             Icon(
@@ -432,6 +637,12 @@ class EmulationActivity : ComponentActivity() {
                     }
 
                     if (showMenu) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = GothamGoldContainer,
+                            selectedLabelColor = GothamGold,
+                            containerColor = GothamNavy,
+                            labelColor = GothamTextSecondary
+                        )
                         AlertDialog(
                             onDismissRequest = {
                                 showMenu = false
@@ -447,16 +658,85 @@ class EmulationActivity : ComponentActivity() {
                                 )
                             },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (engineRunning) {
+                                        val audioMs = try { LibretroNative.getAudioBufferMs() } catch (_: Throwable) { 0 }
+                                        Text(
+                                            text = "$backendBadge • %.1f ms/frame • ${regionProfile.vsyncLabel} • Audio ${audioMs}ms • ${thermalState.label}".format(frameTimeMs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GothamTextSecondary
+                                        )
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = showPad, onCheckedChange = { showPad = it })
                                         Text("Tampilkan Tombol Sentuh", color = GothamTextPrimary)
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = showFps, onCheckedChange = { showFps = it })
-                                        Text("Tampilkan FPS Overlay", color = GothamTextPrimary)
+                                        Text("Tampilkan FPS & Status HUD", color = GothamTextPrimary)
                                     }
                                     if (engineRunning) {
+                                        Text(
+                                            text = "Koreksi Warna Cepat (Live)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = GothamGold
+                                        )
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            listOf(
+                                                ColorPreset.PS2_STANDARD,
+                                                ColorPreset.VIVID_AMOLED,
+                                                ColorPreset.BRIGHT_GOTHAM
+                                            ).forEach { preset ->
+                                                FilterChip(
+                                                    selected = activeColorPreset == preset,
+                                                    onClick = {
+                                                        activeColorPreset = preset
+                                                        brightness = preset.brightness
+                                                        contrast = preset.contrast
+                                                        gamma = preset.gamma
+                                                        saturation = preset.saturation
+                                                        expandTv = preset.expandTvRange
+                                                        pushLiveColor(brightness, contrast, gamma, saturation, expandTv, swapRB)
+                                                    },
+                                                    label = { Text(preset.label) },
+                                                    colors = chipColors,
+                                                    modifier = Modifier.testTag("hud_color_${preset.name.lowercase()}")
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "Kecerahan: %+.0f%%".format(brightness * 100f),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GothamTextSecondary
+                                        )
+                                        Slider(
+                                            value = brightness,
+                                            onValueChange = {
+                                                brightness = it
+                                                activeColorPreset = ColorPreset.CUSTOM
+                                                pushLiveColor(brightness, contrast, gamma, saturation, expandTv, swapRB)
+                                            },
+                                            valueRange = -0.25f..0.25f,
+                                            colors = SliderDefaults.colors(thumbColor = GothamGold, activeTrackColor = GothamGold)
+                                        )
+                                        Text(
+                                            text = "Gamma: %.2f".format(gamma),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GothamTextSecondary
+                                        )
+                                        Slider(
+                                            value = gamma,
+                                            onValueChange = {
+                                                gamma = it
+                                                activeColorPreset = ColorPreset.CUSTOM
+                                                pushLiveColor(brightness, contrast, gamma, saturation, expandTv, swapRB)
+                                            },
+                                            valueRange = 0.70f..1.60f,
+                                            colors = SliderDefaults.colors(thumbColor = GothamGold, activeTrackColor = GothamGold)
+                                        )
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -470,7 +750,7 @@ class EmulationActivity : ComponentActivity() {
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 },
-                                                modifier = Modifier.weight(1f)
+                                                modifier = Modifier.weight(1f).testTag("save_state_button")
                                             ) {
                                                 Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                                                 Spacer(Modifier.width(4.dp))
@@ -485,7 +765,7 @@ class EmulationActivity : ComponentActivity() {
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 },
-                                                modifier = Modifier.weight(1f)
+                                                modifier = Modifier.weight(1f).testTag("load_state_button")
                                             ) {
                                                 Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
                                                 Spacer(Modifier.width(4.dp))
@@ -499,7 +779,7 @@ class EmulationActivity : ComponentActivity() {
                                                 isMenuOpen = false
                                                 LibretroNative.setPaused(false)
                                             },
-                                            modifier = Modifier.fillMaxWidth()
+                                            modifier = Modifier.fillMaxWidth().testTag("reset_game_button")
                                         ) {
                                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(6.dp))
@@ -507,7 +787,7 @@ class EmulationActivity : ComponentActivity() {
                                         }
                                     } else {
                                         Text(
-                                            text = "Catatan: Save State, Load State, dan Reset aktif otomatis setelah APK dibangun via GitHub Actions.",
+                                            text = "Catatan: Save State, Load State, koreksi warna & Reset aktif otomatis setelah APK dibangun via GitHub Actions.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = GothamTextMuted
                                         )
@@ -521,22 +801,72 @@ class EmulationActivity : ComponentActivity() {
                                         isMenuOpen = false
                                         if (engineRunning) LibretroNative.setPaused(false)
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = GothamGold, contentColor = GothamNavy)
+                                    colors = ButtonDefaults.buttonColors(containerColor = GothamGold, contentColor = GothamNavy),
+                                    modifier = Modifier.testTag("resume_emulation_button")
                                 ) {
                                     Text(stringResource(R.string.action_resume))
                                 }
                             },
                             dismissButton = {
-                                OutlinedButton(onClick = {
-                                    isMenuOpen = false
-                                    finish()
-                                }) {
+                                OutlinedButton(
+                                    onClick = {
+                                        isMenuOpen = false
+                                        finish()
+                                    },
+                                    modifier = Modifier.testTag("exit_emulation_button")
+                                ) {
                                     Text(stringResource(R.string.action_exit_launcher), color = GothamTextSecondary)
                                 }
                             }
                         )
                     }
                 }
+            }
+        }
+    }
+
+    private fun registerThermalListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        try {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                val mapped = when (status) {
+                    PowerManager.THERMAL_STATUS_NONE,
+                    PowerManager.THERMAL_STATUS_LIGHT -> ThermalStateLabel.NORMAL
+                    PowerManager.THERMAL_STATUS_MODERATE -> ThermalStateLabel.WARM
+                    PowerManager.THERMAL_STATUS_SEVERE -> ThermalStateLabel.HOT
+                    PowerManager.THERMAL_STATUS_CRITICAL,
+                    PowerManager.THERMAL_STATUS_EMERGENCY,
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> ThermalStateLabel.CRITICAL
+                    else -> ThermalStateLabel.UNKNOWN
+                }
+                runOnUiThread { onThermalChangedUi?.invoke(mapped) }
+            }
+            pm.addThermalStatusListener(listener)
+            thermalListener = listener
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterThermalListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
+        try {
+            getSystemService(PowerManager::class.java)?.removeThermalStatusListener(listener)
+        } catch (_: Throwable) {
+        }
+        thermalListener = null
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface?, targetHz: Double, syncRefreshRate: Boolean) {
+        if (!syncRefreshRate || surface == null || !surface.isValid) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(
+                    targetHz.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                )
+            } catch (_: Throwable) {
             }
         }
     }
@@ -657,22 +987,170 @@ class EmulationActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        activityPaused = true
         if (engineRunning) LibretroNative.setPaused(true)
         glView?.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        activityPaused = false
         hideSystemBars()
         glView?.onResume()
         if (engineRunning && !isMenuOpen) LibretroNative.setPaused(false)
     }
 
+    private inner class VulkanRenderRunner(
+        private val surface: Surface,
+        private val initWidth: Int,
+        private val initHeight: Int,
+        private val onFpsMeasured: (Int, Float) -> Unit,
+        private val onFailed: (String) -> Unit
+    ) {
+        private val running = AtomicBoolean(false)
+        @Volatile private var pendingResizeW = 0
+        @Volatile private var pendingResizeH = 0
+        @Volatile private var activeSurface: Surface = surface
+        private var thread: Thread? = null
+
+        fun start() {
+            if (!running.compareAndSet(false, true)) return
+            thread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                } catch (_: Throwable) {
+                }
+                val ok = try {
+                    LibretroNative.onVulkanSurfaceCreated(activeSurface, initWidth, initHeight)
+                } catch (t: Throwable) {
+                    false
+                }
+                if (!ok) {
+                    running.set(false)
+                    val err = try { LibretroNative.getLastError() } catch (_: Throwable) { "" }
+                    runOnUiThread { onFailed(err) }
+                    return@Thread
+                }
+
+                fpsFrameCount = 0
+                fpsLastTimeNs = 0L
+
+                while (running.get() && engineRunning) {
+                    val rw = pendingResizeW
+                    val rh = pendingResizeH
+                    if (rw > 0 && rh > 0) {
+                        pendingResizeW = 0
+                        pendingResizeH = 0
+                        try {
+                            LibretroNative.onVulkanSurfaceChanged(activeSurface, rw, rh)
+                        } catch (_: Throwable) {
+                        }
+                    }
+
+                    if (activityPaused || isMenuOpen) {
+                        try { Thread.sleep(16L) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+
+                    val emulated = try {
+                        LibretroNative.onVulkanDrawFrame()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val now = System.nanoTime()
+                    if (fpsLastTimeNs == 0L) fpsLastTimeNs = now
+                    if (emulated) fpsFrameCount++
+                    val elapsed = now - fpsLastTimeNs
+                    if (elapsed >= 1_000_000_000L) {
+                        val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()
+                        val ft = try { LibretroNative.getFrameTimeMs() } catch (_: Throwable) { 0f }
+                        fpsFrameCount = 0
+                        fpsLastTimeNs = now
+                        runOnUiThread { onFpsMeasured(measured, ft) }
+                    }
+                }
+
+                try {
+                    LibretroNative.onVulkanSurfaceDestroyed()
+                } catch (_: Throwable) {
+                }
+            }, "PS2-Vulkan-Render").apply { start() }
+        }
+
+        fun onResize(newSurface: Surface, w: Int, h: Int) {
+            activeSurface = newSurface
+            pendingResizeW = w
+            pendingResizeH = h
+        }
+
+        fun stop() {
+            running.set(false)
+            val t = thread
+            thread = null
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(1500L)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun VulkanEmulationSurface(
+        targetVsyncHz: Double,
+        syncRefreshRate: Boolean,
+        onFpsMeasured: (Int, Float) -> Unit,
+        onVulkanFailed: (String) -> Unit
+    ) {
+        val currentOnFps by rememberUpdatedState(onFpsMeasured)
+        val currentOnFailed by rememberUpdatedState(onVulkanFailed)
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    holder.setFormat(PixelFormat.RGBA_8888)
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(h: SurfaceHolder) {
+                            applySurfaceFrameRate(h.surface, targetVsyncHz, syncRefreshRate)
+                            val w = width.coerceAtLeast(1)
+                            val hgt = height.coerceAtLeast(1)
+                            vulkanRunner?.stop()
+                            val runner = VulkanRenderRunner(
+                                surface = h.surface,
+                                initWidth = w,
+                                initHeight = hgt,
+                                onFpsMeasured = { fps, ft -> currentOnFps(fps, ft) },
+                                onFailed = { err -> currentOnFailed(err) }
+                            )
+                            vulkanRunner = runner
+                            runner.start()
+                        }
+
+                        override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            applySurfaceFrameRate(h.surface, targetVsyncHz, syncRefreshRate)
+                            if (width > 0 && height > 0) {
+                                vulkanRunner?.onResize(h.surface, width, height)
+                            }
+                        }
+
+                        override fun surfaceDestroyed(h: SurfaceHolder) {
+                            vulkanRunner?.stop()
+                            vulkanRunner = null
+                        }
+                    })
+                }
+            }
+        )
+    }
+
     @Composable
     private fun EmulationSurface(
         glesMajor: Int,
+        targetVsyncHz: Double,
+        syncRefreshRate: Boolean,
         onViewCreated: (GLSurfaceView) -> Unit,
-        onFpsMeasured: (Int) -> Unit,
+        onFpsMeasured: (Int, Float) -> Unit,
         onFatalError: (String) -> Unit
     ) {
         val currentOnFpsMeasured by rememberUpdatedState(onFpsMeasured)
@@ -690,6 +1168,7 @@ class EmulationActivity : ComponentActivity() {
                         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
                             fpsFrameCount = 0
                             fpsLastTimeNs = 0L
+                            applySurfaceFrameRate(holder.surface, targetVsyncHz, syncRefreshRate)
                             try {
                                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                             } catch (_: Throwable) {
@@ -702,6 +1181,7 @@ class EmulationActivity : ComponentActivity() {
                         }
 
                         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+                            applySurfaceFrameRate(holder.surface, targetVsyncHz, syncRefreshRate)
                             LibretroNative.onSurfaceChanged(w, h)
                         }
 
@@ -713,9 +1193,10 @@ class EmulationActivity : ComponentActivity() {
                             val elapsed = now - fpsLastTimeNs
                             if (elapsed >= 1_000_000_000L) {
                                 val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()
+                                val ft = try { LibretroNative.getFrameTimeMs() } catch (_: Throwable) { 0f }
                                 fpsFrameCount = 0
                                 fpsLastTimeNs = now
-                                runOnUiThread { currentOnFpsMeasured(measured) }
+                                runOnUiThread { currentOnFpsMeasured(measured, ft) }
                             }
                         }
                     })
@@ -728,8 +1209,7 @@ class EmulationActivity : ComponentActivity() {
 
     /**
      * Picks an 8-bit-per-channel true-color EGL config with zero window depth/stencil
-     * to eliminate 16-bit RGB_565 color banding and save TBDR memory bandwidth (the core
-     * owns depth/stencil on its offscreen FBO). Safely falls back on unusual GPUs.
+     * to eliminate 16-bit RGB_565 color banding and save TBDR memory bandwidth.
      */
     private class TrueColorConfigChooser(private val glesMajor: Int) : GLSurfaceView.EGLConfigChooser {
         override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
@@ -773,8 +1253,11 @@ class EmulationActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        unregisterThermalListener()
         isMenuOpen = false
+        activityPaused = true
+        vulkanRunner?.stop()
+        vulkanRunner = null
         if (engineRunning) {
             engineRunning = false
             LibretroNative.setPaused(true)
@@ -782,5 +1265,6 @@ class EmulationActivity : ComponentActivity() {
             LibretroNative.shutdown()
         }
         glView = null
+        super.onDestroy()
     }
 }

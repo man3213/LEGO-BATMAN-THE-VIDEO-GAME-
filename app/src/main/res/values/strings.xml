@@ -16,6 +16,7 @@
     <string name="action_load_state">Muat State</string>
     <string name="action_reset_game">Reset Game</string>
     <string name="action_import_driver">Import Custom Driver (.zip / .adpkg)</string>
+    <string name="action_import_patch">Import Patch .pnach</string>
     <string name="empty_games_title">LEGO Batman PS2 Belum Dimuat</string>
     <string name="empty_games_desc">Port khusus ini hanya menerima file LEGO Batman: The Videogame PS2 (SLUS-21785 / SLES-55135 / SLPS-25908). Game lain otomatis diblokir.</string>
     <string name="engine_missing_title">Core PS2 ARM64 Belum Terpasang di Build Ini</string>

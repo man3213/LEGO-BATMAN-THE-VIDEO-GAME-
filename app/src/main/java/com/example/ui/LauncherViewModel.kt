@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.BiosEntry
+import com.example.data.BlendingAccuracyMode
+import com.example.data.ColorPreset
 import com.example.data.DeviceHardwareProfile
 import com.example.data.DeviceTier
 import com.example.data.DriverEntry
@@ -12,9 +14,12 @@ import com.example.data.EngineStatus
 import com.example.data.GamepadDeviceInfo
 import com.example.data.GpuFamily
 import com.example.data.GraphicsSettings
+import com.example.data.HwDownloadMode
 import com.example.data.ImportResult
 import com.example.data.ImportedGame
 import com.example.data.LauncherRepository
+import com.example.data.PnachPatchEntry
+import com.example.data.PnachPatchManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -29,6 +34,7 @@ data class LauncherUiState(
     val selectedTab: Int = 0,
     val games: List<ImportedGame> = emptyList(),
     val biosList: List<BiosEntry> = emptyList(),
+    val patches: List<PnachPatchEntry> = emptyList(),
     val drivers: List<DriverEntry> = emptyList(),
     val engineStatus: EngineStatus = EngineStatus(
         bridgeLoaded = false,
@@ -44,6 +50,7 @@ data class LauncherUiState(
     val importProgress: Int? = null,
     val importLabel: String = "",
     val savesUsageKb: Long = 0L,
+    val shaderCacheKb: Long = 0L,
     val connectedPads: List<GamepadDeviceInfo> = emptyList(),
     val statusMessage: String? = null,
     val deviceProfile: DeviceHardwareProfile = DeviceHardwareProfile(
@@ -63,7 +70,10 @@ data class LauncherUiState(
     )
 )
 
-class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
+class LauncherViewModel(
+    private val repo: LauncherRepository,
+    private val patchManager: PnachPatchManager
+) : ViewModel() {
 
     val settings: StateFlow<GraphicsSettings> = repo.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -83,17 +93,21 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             withContext(Dispatchers.IO) { repo.ensurePs2SystemAssets() }
             val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
             val biosList = withContext(Dispatchers.IO) { repo.listBiosFiles() }
+            val patches = withContext(Dispatchers.IO) { patchManager.listPatches() }
             val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
             val engine = withContext(Dispatchers.IO) { repo.inspectEngineStatus() }
             val savesKb = withContext(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
+            val cacheKb = withContext(Dispatchers.IO) { repo.getShaderCacheUsageBytes() / 1024L }
             val profile = withContext(Dispatchers.IO) { repo.detectDeviceProfile() }
             _uiState.update {
                 it.copy(
                     games = games,
                     biosList = biosList,
+                    patches = patches,
                     drivers = drivers,
                     engineStatus = engine,
                     savesUsageKb = savesKb,
+                    shaderCacheKb = cacheKb,
                     deviceProfile = profile
                 )
             }
@@ -129,46 +143,95 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
         viewModelScope.launch { repo.saveSettings(updated) }
     }
 
+    fun applyColorPreset(preset: ColorPreset) {
+        val updated = settings.value.copy(
+            colorPreset = preset,
+            brightness = preset.brightness,
+            contrast = preset.contrast,
+            gamma = preset.gamma,
+            saturation = preset.saturation,
+            expandTvRange = preset.expandTvRange
+        )
+        saveSettings(updated)
+        _uiState.update { it.copy(statusMessage = "Profil warna ${preset.label} aktif") }
+    }
+
+    fun resetColorSettings() {
+        val updated = settings.value.copy(
+            colorPreset = ColorPreset.PS2_STANDARD,
+            brightness = 0.0f,
+            contrast = 1.0f,
+            gamma = 1.0f,
+            saturation = 1.0f,
+            expandTvRange = false,
+            swapRedBlue = false
+        )
+        saveSettings(updated)
+        _uiState.update { it.copy(statusMessage = "Koreksi warna dikembalikan ke standar PS2") }
+    }
+
     fun applyGraphicsPreset(preset: String) {
         val current = settings.value
+        val fastmemSafe = _uiState.value.deviceProfile.fastmemSafe
         val updated = when (preset) {
             "battery" -> current.copy(
                 resolution = "640x448",
                 frameskip = "auto",
                 renderingMode = "Skip buffer effects",
+                blendingAccuracy = BlendingAccuracyMode.BASIC,
+                hwDownloadMode = HwDownloadMode.NO_READBACKS,
+                autoFlush = true,
+                halfPixelOffset = false,
                 linearFilter = false,
                 hardwareTransform = true,
                 vertexCache = true,
-                fastMemory = true,
+                fastMemory = fastmemSafe,
                 disableSlowEffects = true,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
+                enableShaderCache = true,
+                syncRefreshRate = true,
+                thermalProtection = true,
                 cacheIsoInRam = false
             )
             "sharp" -> current.copy(
                 resolution = "1280x896",
                 frameskip = "0",
                 renderingMode = "Buffered rendering",
+                blendingAccuracy = BlendingAccuracyMode.MEDIUM,
+                hwDownloadMode = HwDownloadMode.ACCURATE,
+                autoFlush = true,
+                halfPixelOffset = false,
                 linearFilter = true,
                 hardwareTransform = true,
                 vertexCache = true,
-                fastMemory = true,
+                fastMemory = fastmemSafe,
                 disableSlowEffects = false,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
+                enableShaderCache = true,
+                syncRefreshRate = true,
+                thermalProtection = true,
                 cacheIsoInRam = false
             )
             else -> current.copy( // balanced (optimal mid-range PS2 profile)
                 resolution = "640x448",
                 frameskip = "auto",
                 renderingMode = "Buffered rendering",
+                blendingAccuracy = BlendingAccuracyMode.MEDIUM,
+                hwDownloadMode = HwDownloadMode.ACCURATE,
+                autoFlush = true,
+                halfPixelOffset = false,
                 linearFilter = true,
                 hardwareTransform = true,
                 vertexCache = true,
-                fastMemory = true,
+                fastMemory = fastmemSafe,
                 disableSlowEffects = true,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
+                enableShaderCache = true,
+                syncRefreshRate = true,
+                thermalProtection = true,
                 cacheIsoInRam = false
             )
         }
@@ -260,6 +323,44 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
                     biosList = biosList,
                     engineStatus = engine,
                     statusMessage = "BIOS ${entry.name} dihapus"
+                )
+            }
+        }
+    }
+
+    fun importPatch(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { patchManager.importPatchFromUri(uri) }
+            val patches = withContext(Dispatchers.IO) { patchManager.listPatches() }
+            val msg = when (result) {
+                is ImportResult.Success -> "Patch ditambahkan: ${result.fileName}"
+                is ImportResult.Error -> result.message
+            }
+            _uiState.update { it.copy(patches = patches, statusMessage = msg) }
+        }
+    }
+
+    fun togglePatch(entry: PnachPatchEntry, enabled: Boolean) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { patchManager.togglePatch(entry, enabled) }
+            val patches = withContext(Dispatchers.IO) { patchManager.listPatches() }
+            _uiState.update {
+                it.copy(
+                    patches = patches,
+                    statusMessage = "${entry.displayTitle}: ${if (enabled) "Aktif" else "Nonaktif"}"
+                )
+            }
+        }
+    }
+
+    fun deletePatch(entry: PnachPatchEntry) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { patchManager.deletePatch(entry) }
+            val patches = withContext(Dispatchers.IO) { patchManager.listPatches() }
+            _uiState.update {
+                it.copy(
+                    patches = patches,
+                    statusMessage = "Patch ${entry.displayTitle} dihapus"
                 )
             }
         }
@@ -368,10 +469,28 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
         }
     }
 
-    class Factory(private val repo: LauncherRepository) : ViewModelProvider.Factory {
+    fun clearShaderCache() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.clearShaderCache() }
+            val cacheKb = withContext(Dispatchers.IO) { repo.getShaderCacheUsageBytes() / 1024L }
+            val engine = withContext(Dispatchers.IO) { repo.inspectEngineStatus() }
+            _uiState.update {
+                it.copy(
+                    shaderCacheKb = cacheKb,
+                    engineStatus = engine,
+                    statusMessage = "Cache shader PS2 dibersihkan"
+                )
+            }
+        }
+    }
+
+    class Factory(
+        private val repo: LauncherRepository,
+        private val patchManager: PnachPatchManager
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return LauncherViewModel(repo) as T
+            return LauncherViewModel(repo, patchManager) as T
         }
     }
 }

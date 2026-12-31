@@ -70,13 +70,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BiosEntry
+import com.example.data.BlendingAccuracyMode
+import com.example.data.ColorPreset
 import com.example.data.DeviceHardwareProfile
 import com.example.data.DeviceTier
 import com.example.data.DriverEntry
 import com.example.data.GamepadDeviceInfo
 import com.example.data.GamepadLiveState
 import com.example.data.GraphicsSettings
+import com.example.data.HwDownloadMode
 import com.example.data.ImportedGame
+import com.example.data.PnachPatchEntry
+import com.example.data.RenderBackendMode
 import com.example.ui.theme.GothamGold
 import com.example.ui.theme.GothamGoldBorder
 import com.example.ui.theme.GothamGoldContainer
@@ -103,6 +108,9 @@ fun GamesTab(
     onAddBios: () -> Unit,
     onSelectBios: (String) -> Unit,
     onDeleteBios: (BiosEntry) -> Unit,
+    onImportPatch: () -> Unit,
+    onTogglePatch: (PnachPatchEntry, Boolean) -> Unit,
+    onDeletePatch: (PnachPatchEntry) -> Unit,
     onSearchChange: (String) -> Unit,
     onPlay: (ImportedGame) -> Unit,
     onDelete: (ImportedGame) -> Unit,
@@ -111,6 +119,7 @@ fun GamesTab(
 ) {
     var gameToDelete by remember { mutableStateOf<ImportedGame?>(null) }
     var biosToDelete by remember { mutableStateOf<BiosEntry?>(null) }
+    var patchToDelete by remember { mutableStateOf<PnachPatchEntry?>(null) }
 
     val filteredGames = remember(uiState.games, uiState.searchQuery) {
         if (uiState.searchQuery.isBlank()) uiState.games
@@ -198,6 +207,15 @@ fun GamesTab(
                 onAddBios = onAddBios,
                 onSelectBios = onSelectBios,
                 onDeleteBiosRequest = { biosToDelete = it }
+            )
+        }
+
+        item {
+            PnachPatchManagerCard(
+                patches = uiState.patches,
+                onImportPatch = onImportPatch,
+                onTogglePatch = onTogglePatch,
+                onDeletePatchRequest = { patchToDelete = it }
             )
         }
 
@@ -379,6 +397,36 @@ fun GamesTab(
             }
         )
     }
+
+    patchToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { patchToDelete = null },
+            containerColor = GothamSurfaceElevated,
+            title = { Text("Hapus Patch .pnach?", color = GothamGold) },
+            text = {
+                Text(
+                    "File patch '${target.fileName}' akan dihapus dari folder system/pcsx2/patches/.",
+                    color = GothamTextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeletePatch(target)
+                        patchToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError, contentColor = GothamNavy)
+                ) {
+                    Text(stringResource(R.string.action_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { patchToDelete = null }) {
+                    Text(stringResource(R.string.action_cancel), color = GothamTextSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -493,6 +541,7 @@ private fun Ps2BiosCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GameRowCard(
     game: ImportedGame,
@@ -530,9 +579,17 @@ private fun GameRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     StatusPill(label = game.extension, color = GothamGold)
                     StatusPill(label = "${game.sizeMb} MB", color = StatusInfo)
+                    StatusPill(
+                        label = "${game.regionProfile.region.shortLabel} • ${game.regionProfile.vsyncLabel}",
+                        color = if (game.regionProfile.isPal) StatusWarning else StatusSuccess
+                    )
+                    StatusPill(label = game.regionProfile.serial, color = GothamGold)
                     if (game.hasSaveState) {
                         StatusPill(label = "STATE", color = StatusSuccess)
                     }
@@ -611,10 +668,14 @@ fun GraphicsTab(
     settings: GraphicsSettings,
     deviceProfile: DeviceHardwareProfile,
     savesUsageKb: Long,
+    shaderCacheKb: Long,
     onSave: (GraphicsSettings) -> Unit,
     onApplyPreset: (String) -> Unit,
+    onApplyColorPreset: (ColorPreset) -> Unit,
+    onResetColor: () -> Unit,
     onAutoOptimize: () -> Unit,
-    onClearSaveStates: () -> Unit
+    onClearSaveStates: () -> Unit,
+    onClearShaderCache: () -> Unit
 ) {
     val chipColors = FilterChipDefaults.filterChipColors(
         selectedContainerColor = GothamGoldContainer,
@@ -653,12 +714,34 @@ fun GraphicsTab(
                     text = "${deviceProfile.tier.label} • %.1f GB RAM • %d Core • %s • GLES %s".format(
                         deviceProfile.totalRamGb,
                         deviceProfile.cpuCores,
-                        if (deviceProfile.is64Bit) "64-bit" else "32-bit",
+                        if (deviceProfile.is64Bit) "ARM64" else "32-bit",
                         deviceProfile.glesVersion
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = GothamTextPrimary
                 )
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    StatusPill(
+                        label = deviceProfile.vulkanVersionLabel,
+                        color = if (deviceProfile.supportsVulkan11) StatusSuccess else StatusWarning
+                    )
+                    StatusPill(
+                        label = deviceProfile.refreshRatesLabel,
+                        color = StatusInfo
+                    )
+                    StatusPill(
+                        label = deviceProfile.cpuSimd.summaryLabel(),
+                        color = GothamGold
+                    )
+                    StatusPill(
+                        label = "Termal: ${deviceProfile.thermalState.label}",
+                        color = if (deviceProfile.thermalState.isHot) StatusError else StatusSuccess
+                    )
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = deviceProfile.summary,
@@ -728,6 +811,25 @@ fun GraphicsTab(
 
         item {
             SettingSectionCard(
+                title = "Backend Grafis PS2",
+                subtitle = "Auto memilih Vulkan zero-copy bila didukung GPU/core, lalu fallback otomatis ke OpenGL ES 3.2 tanpa crash."
+            ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RenderBackendMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.backendMode == mode,
+                            onClick = { onSave(settings.copy(backendMode = mode)) },
+                            label = { Text(mode.label) },
+                            colors = chipColors,
+                            modifier = Modifier.testTag("backend_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SettingSectionCard(
                 title = "Resolusi Render Internal PS2",
                 subtitle = "1x PS2 paling stabil & minim gremesek di GPU ${deviceProfile.gpuName}; pilih 2x HD jika FPS sudah aman."
             ) {
@@ -790,6 +892,102 @@ fun GraphicsTab(
         }
 
         item {
+            SettingSectionCard(
+                title = "Akurasi Blending & Readback GPU",
+                subtitle = "Medium + AutoFlush memperbaiki kotak hitam, bayangan & partikel LEGO Batman PS2."
+            ) {
+                Text("Akurasi Blending", style = MaterialTheme.typography.bodySmall, color = GothamTextSecondary)
+                Spacer(Modifier.height(4.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BlendingAccuracyMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.blendingAccuracy == mode,
+                            onClick = { onSave(settings.copy(blendingAccuracy = mode)) },
+                            label = { Text(mode.label) },
+                            colors = chipColors,
+                            modifier = Modifier.testTag("blend_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("HW Download Mode (Readback)", style = MaterialTheme.typography.bodySmall, color = GothamTextSecondary)
+                Spacer(Modifier.height(4.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HwDownloadMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.hwDownloadMode == mode,
+                            onClick = { onSave(settings.copy(hwDownloadMode = mode)) },
+                            label = { Text(mode.label) },
+                            colors = chipColors,
+                            modifier = Modifier.testTag("hwdl_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                SettingSwitchRow(
+                    title = "AutoFlush (Anti Kotak Hitam / Shadow Bug)",
+                    subtitle = "Flush framebuffer otomatis pada efek cahaya & alpha LEGO Batman.",
+                    checked = settings.autoFlush,
+                    onCheckedChange = { onSave(settings.copy(autoFlush = it)) },
+                    testTag = "switch_auto_flush"
+                )
+                SettingSwitchRow(
+                    title = "Half-Pixel Offset",
+                    subtitle = "Aktifkan bila muncul garis tipis/geser 1px pada upscale 2x/3x.",
+                    checked = settings.halfPixelOffset,
+                    onCheckedChange = { onSave(settings.copy(halfPixelOffset = it)) },
+                    testTag = "switch_half_pixel_offset"
+                )
+            }
+        }
+
+        item {
+            ColorCorrectionCard(
+                settings = settings,
+                chipColors = chipColors,
+                onSave = onSave,
+                onApplyPreset = onApplyColorPreset,
+                onResetColor = onResetColor
+            )
+        }
+
+        item {
+            SettingSectionCard(
+                title = "Sinkronisasi Layar & Stabilitas ARM64",
+                subtitle = "Kunci FPS ke region asli PS2 (59.94 Hz NTSC / 50.00 Hz PAL) agar anti 2x speed di layar 90/120Hz."
+            ) {
+                SettingSwitchRow(
+                    title = "Sinkronisasi Layar 60/90/120Hz ke Region PS2",
+                    subtitle = "Gunakan Surface.setFrameRate() agar pacing halus tanpa speed-up 2x.",
+                    checked = settings.syncRefreshRate,
+                    onCheckedChange = { onSave(settings.copy(syncRefreshRate = it)) },
+                    testTag = "switch_sync_refresh"
+                )
+                SettingSwitchRow(
+                    title = "Cache Shader Persisten",
+                    subtitle = "Mengurangi stutter saat transisi area atau efek ledakan pertama kali.",
+                    checked = settings.enableShaderCache,
+                    onCheckedChange = { onSave(settings.copy(enableShaderCache = it)) },
+                    testTag = "switch_shader_cache"
+                )
+                SettingSwitchRow(
+                    title = "Proteksi Termal (Peringatan Panas)",
+                    subtitle = "Pantau suhu HP via PowerManager untuk mendeteksi throttling FPS.",
+                    checked = settings.thermalProtection,
+                    onCheckedChange = { onSave(settings.copy(thermalProtection = it)) },
+                    testTag = "switch_thermal_protection"
+                )
+                SettingSwitchRow(
+                    title = "Izinkan Fallback PLAY! HLE Tanpa Peringatan",
+                    subtitle = "Jika nonaktif, aplikasi selalu mengingatkan untuk memasang BIOS PS2 asli (PCEE2).",
+                    checked = settings.allowHleFallback,
+                    onCheckedChange = { onSave(settings.copy(allowHleFallback = it)) },
+                    testTag = "switch_allow_hle"
+                )
+            }
+        }
+
+        item {
             SettingSectionCard(title = "Optimasi Hardware & Tampilan") {
                 SettingSwitchRow(
                     title = "Filter Tekstur Bilinear",
@@ -810,8 +1008,8 @@ fun GraphicsTab(
                     onCheckedChange = { onSave(settings.copy(vertexCache = it)) }
                 )
                 SettingSwitchRow(
-                    title = "Fast Memory (JIT)",
-                    subtitle = "Akses memori lebih cepat untuk CPU ARM64.",
+                    title = "Fast Memory (JIT ARM64)",
+                    subtitle = if (deviceProfile.fastmemSafe) "Aman aktif di perangkat 64-bit ini." else "Dinonaktifkan otomatis (RAM < 4.5 GB).",
                     checked = settings.fastMemory,
                     onCheckedChange = { onSave(settings.copy(fastMemory = it)) }
                 )
@@ -841,7 +1039,7 @@ fun GraphicsTab(
                 )
                 SettingSwitchRow(
                     title = "Tampilkan FPS Overlay",
-                    subtitle = "Pantau kestabilan frame rate di pojok layar saat bermain.",
+                    subtitle = "Pantau kestabilan frame rate, region & backend di layar saat bermain.",
                     checked = settings.showFps,
                     onCheckedChange = { onSave(settings.copy(showFps = it)) }
                 )
@@ -850,18 +1048,33 @@ fun GraphicsTab(
 
         item {
             SettingSectionCard(
-                title = "Penyimpanan Save & State",
-                subtitle = "Total terpakai: $savesUsageKb KB"
+                title = "Penyimpanan Save State & Cache Shader",
+                subtitle = "Save state: $savesUsageKb KB • Cache shader: $shaderCacheKb KB"
             ) {
-                OutlinedButton(
-                    onClick = onClearSaveStates,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, StatusError.copy(alpha = 0.55f)),
-                    modifier = Modifier.testTag("clear_states_button")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = StatusError, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Bersihkan Semua Save State", color = StatusError)
+                    OutlinedButton(
+                        onClick = onClearSaveStates,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, StatusError.copy(alpha = 0.55f)),
+                        modifier = Modifier.height(48.dp).testTag("clear_states_button")
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = StatusError, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bersihkan Save State", color = StatusError)
+                    }
+                    OutlinedButton(
+                        onClick = onClearShaderCache,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.6f)),
+                        modifier = Modifier.height(48.dp).testTag("clear_shader_cache_button")
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bersihkan Cache Shader", color = StatusWarning)
+                    }
                 }
             }
         }
@@ -977,6 +1190,46 @@ fun DriversTab(
                 ) {
                     Text("OpenGL ES", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
                     Text(uiState.engineStatus.glesVersion, style = MaterialTheme.typography.labelSmall, color = StatusSuccess)
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Vulkan", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
+                    Text(
+                        text = uiState.deviceProfile.vulkanVersionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (uiState.deviceProfile.supportsVulkan11) StatusSuccess else StatusWarning
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Refresh Rate Layar", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
+                    Text(uiState.deviceProfile.refreshRatesLabel, style = MaterialTheme.typography.labelSmall, color = StatusInfo)
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("ARM64 SIMD", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
+                    Text(uiState.deviceProfile.cpuSimd.summaryLabel(), style = MaterialTheme.typography.labelSmall, color = GothamGold)
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Status Termal", style = MaterialTheme.typography.bodySmall, color = GothamTextMuted)
+                    Text(
+                        text = uiState.deviceProfile.thermalState.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (uiState.deviceProfile.thermalState.isHot) StatusError else StatusSuccess
+                    )
                 }
             }
         }

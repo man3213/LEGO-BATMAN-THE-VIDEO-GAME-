@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -129,7 +130,8 @@ fun SettingSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String? = null
 ) {
     Row(
         modifier = Modifier
@@ -154,6 +156,7 @@ fun SettingSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = GothamNavy,
                 checkedTrackColor = GothamGold
@@ -166,14 +169,23 @@ fun SettingSwitchRow(
 @Composable
 fun EngineStatusBanner(status: EngineStatus) {
     val isReady = status.isPlayable
-    val accent = if (isReady) StatusSuccess else StatusWarning
+    val isHleWithoutBios = isReady && status.usesHleFallback && !status.biosReady
+    val accent = when {
+        !isReady -> StatusWarning
+        isHleWithoutBios -> StatusWarning
+        else -> StatusSuccess
+    }
     GothamCard(
         borderColor = accent.copy(alpha = 0.45f),
-        backgroundColor = if (isReady) GothamSurface.copy(alpha = 0.85f) else GothamSurfaceElevated.copy(alpha = 0.90f)
+        backgroundColor = if (isReady && !isHleWithoutBios) GothamSurface.copy(alpha = 0.85f) else GothamSurfaceElevated.copy(alpha = 0.90f)
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Icon(
-                imageVector = if (isReady) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+                imageVector = when {
+                    !isReady -> Icons.Rounded.Info
+                    isHleWithoutBios -> Icons.Rounded.Warning
+                    else -> Icons.Rounded.CheckCircle
+                },
                 contentDescription = null,
                 tint = accent,
                 modifier = Modifier.size(20.dp)
@@ -188,19 +200,19 @@ fun EngineStatusBanner(status: EngineStatus) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = if (isReady) {
-                        if (status.usesHleFallback && !status.biosReady) {
-                            "Mode cadangan ${status.coreFileName} aktif (tanpa BIOS) — LEGO Batman lebih akurat & cepat di PCEE2 setelah impor BIOS PS2 (.bin 4 MB)."
+                        if (isHleWithoutBios) {
+                            "Core cadangan PLAY! HLE aktif tanpa BIOS PS2 — warna & FPS LEGO Batman jauh lebih akurat di PCEE2 setelah impor BIOS PS2 asli (.bin 4 MB)."
                         } else {
-                            "Bridge native & ${status.coreFileName} (%.1f MB) aktif • GLES %s • Audio 48kHz Low-Latency".format(
+                            "Bridge native & ${status.coreFileName} (%.1f MB) aktif • ${status.vulkanVersionLabel} • GLES %s • Audio 48kHz".format(
                                 status.coreSizeMb,
                                 status.glesVersion
                             )
                         }
                     } else {
-                        "UI landscape, impor LEGO Batman PS2, BIOS PS2, grafik, driver & gamepad aktif. Push repo ke GitHub agar Actions merakit core PS2 ARM64 (PCEE2 / Play!) ke APK."
+                        "UI landscape, impor LEGO Batman PS2, BIOS PS2, patch .pnach, koreksi warna & gamepad aktif. Push repo ke GitHub agar Actions merakit core PS2 ARM64 + Vulkan bridge ke APK."
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isReady && status.usesHleFallback && !status.biosReady) StatusWarning else GothamTextSecondary
+                    color = if (isHleWithoutBios) StatusWarning else GothamTextSecondary
                 )
                 Spacer(Modifier.height(8.dp))
                 FlowRow(
@@ -216,12 +228,20 @@ fun EngineStatusBanner(status: EngineStatus) {
                         color = if (status.corePresent) StatusSuccess else StatusInfo
                     )
                     StatusPill(
-                        label = if (status.biosReady) "BIOS OK" else "BIOS: Opsional/Import",
+                        label = if (status.supportsVulkan) "Vulkan OK" else "GLES Only",
+                        color = if (status.supportsVulkan) StatusSuccess else StatusInfo
+                    )
+                    StatusPill(
+                        label = if (status.biosReady) "BIOS OK" else "Wajib BIOS (PCEE2)",
                         color = if (status.biosReady) StatusSuccess else StatusWarning
                     )
                     StatusPill(
-                        label = if (status.assetsReady) "Assets OK" else "Assets: CI Bundle",
+                        label = if (status.assetsReady) "GameDB OK" else "Assets: CI Bundle",
                         color = if (status.assetsReady) StatusSuccess else StatusInfo
+                    )
+                    StatusPill(
+                        label = "Cache %.1f MB".format(status.shaderCacheMb),
+                        color = StatusInfo
                     )
                 }
             }
@@ -333,21 +353,26 @@ fun LiveGamepadTesterCard(liveState: GamepadLiveState) {
 
 @Composable
 fun GpuDriverInfoCard(profile: DeviceHardwareProfile) {
+    val vkNote = if (profile.supportsVulkan11) {
+        "${profile.vulkanVersionLabel} siap (zero-copy)."
+    } else {
+        "${profile.vulkanVersionLabel} — menggunakan OpenGL ES ${profile.glesVersion}."
+    }
     val (accent, icon, message) = when (profile.gpuFamily) {
         GpuFamily.ADRENO -> Triple(
             StatusSuccess,
             Icons.Rounded.CheckCircle,
-            "Perangkat ini memakai GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}). Driver sistem bawaan stabil untuk OpenGL ES ${profile.glesVersion}, dan perangkat Adreno juga mendukung custom driver Turnip (.zip/.adpkg)."
+            "GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}) • $vkNote Driver sistem stabil dan perangkat Adreno juga mendukung custom driver Turnip (.zip/.adpkg)."
         )
         GpuFamily.MALI -> Triple(
             StatusWarning,
             Icons.Rounded.Warning,
-            "Perangkat ini memakai GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}). Gunakan 'System GPU Driver (Default)' agar OpenGL ES ${profile.glesVersion} stabil. Driver custom .zip/.adpkg (Turnip) hanya untuk perangkat Snapdragon Adreno."
+            "GPU ${profile.gpuName} (${profile.gpuFamily.displayLabel}) • $vkNote Gunakan 'System GPU Driver (Default)' agar Vulkan & OpenGL ES ${profile.glesVersion} stabil. Driver Turnip hanya untuk Snapdragon Adreno."
         )
         else -> Triple(
             StatusInfo,
             Icons.Rounded.Info,
-            "Perangkat ini memakai GPU ${profile.gpuName}. Gunakan 'System GPU Driver (Default)' agar OpenGL ES ${profile.glesVersion} berjalan optimal. Driver custom .zip/.adpkg (Turnip) umumnya hanya untuk perangkat Snapdragon Adreno."
+            "GPU ${profile.gpuName} • $vkNote Gunakan 'System GPU Driver (Default)' agar Vulkan & OpenGL ES ${profile.glesVersion} berjalan optimal."
         )
     }
     GothamCard(
