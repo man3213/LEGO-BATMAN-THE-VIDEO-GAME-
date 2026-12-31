@@ -142,8 +142,11 @@ uint32_t g_num_sync_images = MAX_FRAMES_IN_FLIGHT;
 uint32_t g_swap_image_index = 0;
 bool g_has_acquired = false;
 bool g_swapchain_dirty = false;
+bool g_swap_supports_transfer_dst = false;
 bool g_ready = false;
 std::string g_gpu_name;
+
+constexpr uint64_t FENCE_TIMEOUT_NS = 500000000ULL; // 500 ms finite timeout prevents permanent ANR
 
 ANativeWindow *g_window = nullptr;
 int g_win_w = 0;
@@ -289,8 +292,8 @@ void vk_set_command_buffers(void *, uint32_t num_cmd, const VkCommandBuffer *cmd
 }
 
 void vk_wait_sync_index(void *) {
-    if (g_device != VK_NULL_HANDLE && g_in_flight_fences[g_sync_index] != VK_NULL_HANDLE) {
-        g_vkWaitForFences(g_device, 1, &g_in_flight_fences[g_sync_index], VK_TRUE, UINT64_MAX);
+    if (g_device != VK_NULL_HANDLE && g_in_flight_fences[g_sync_index] != VK_NULL_HANDLE && g_vkWaitForFences) {
+        g_vkWaitForFences(g_device, 1, &g_in_flight_fences[g_sync_index], VK_TRUE, FENCE_TIMEOUT_NS);
     }
 }
 
@@ -643,7 +646,8 @@ bool create_swapchain(int reqW, int reqH) {
     sci.imageExtent = extent;
     sci.imageArrayLayers = 1;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+    g_swap_supports_transfer_dst = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+    if (g_swap_supports_transfer_dst) {
         usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
     sci.imageUsage = usage;
@@ -676,23 +680,32 @@ bool create_swapchain(int reqW, int reqH) {
     return true;
 }
 
-void cmd_image_barrier(VkCommandBuffer cmd, VkImage img,
-                       VkImageLayout oldLayout, VkImageLayout newLayout,
-                       VkAccessFlags srcAccess, VkAccessFlags dstAccess,
-                       VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
+void cmd_image_barrier_qf(VkCommandBuffer cmd, VkImage img,
+                          VkImageLayout oldLayout, VkImageLayout newLayout,
+                          VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                          VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
+                          uint32_t srcQueueFamily, uint32_t dstQueueFamily) {
     VkImageMemoryBarrier b = {};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcAccessMask = srcAccess;
     b.dstAccessMask = dstAccess;
     b.oldLayout = oldLayout;
     b.newLayout = newLayout;
-    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = srcQueueFamily;
+    b.dstQueueFamilyIndex = dstQueueFamily;
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
     b.subresourceRange.layerCount = 1;
     g_vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+void cmd_image_barrier(VkCommandBuffer cmd, VkImage img,
+                       VkImageLayout oldLayout, VkImageLayout newLayout,
+                       VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                       VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
+    cmd_image_barrier_qf(cmd, img, oldLayout, newLayout, srcAccess, dstAccess,
+                         srcStage, dstStage, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
 }
 
 void fill_interface() {
@@ -778,21 +791,25 @@ bool init_context(ANativeWindow *window, int width, int height, std::string &out
     defaultApp.apiVersion = VK_API_VERSION_1_1;
     const VkApplicationInfo *appInfo = coreApp ? coreApp : &defaultApp;
 
-    if (g_neg_iface && g_neg_iface->interface_version >= 2 && g_neg_iface->create_instance) {
-        g_instance = g_neg_iface->create_instance(
-            g_vkGetInstanceProcAddr, appInfo, default_create_instance_wrapper, nullptr);
-    }
     if (g_instance == VK_NULL_HANDLE) {
-        const char *exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
-        VkInstanceCreateInfo ci = {};
-        ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-        ci.pApplicationInfo = appInfo;
-        ci.enabledExtensionCount = 2;
-        ci.ppEnabledExtensionNames = exts;
-        if (g_vkCreateInstance(&ci, nullptr, &g_instance) != VK_SUCCESS) {
-            outError = "Gagal membuat VkInstance pada GPU ini.";
-            return false;
+        if (g_neg_iface && g_neg_iface->interface_version >= 2 && g_neg_iface->create_instance) {
+            g_instance = g_neg_iface->create_instance(
+                g_vkGetInstanceProcAddr, appInfo, default_create_instance_wrapper, nullptr);
         }
+        if (g_instance == VK_NULL_HANDLE) {
+            const char *exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+            VkInstanceCreateInfo ci = {};
+            ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+            ci.pApplicationInfo = appInfo;
+            ci.enabledExtensionCount = 2;
+            ci.ppEnabledExtensionNames = exts;
+            if (g_vkCreateInstance(&ci, nullptr, &g_instance) != VK_SUCCESS) {
+                outError = "Gagal membuat VkInstance pada GPU ini.";
+                return false;
+            }
+        }
+    } else {
+        VK_LOGI("Reusing existing VkInstance across Android surface recreate");
     }
 
     load_instance_fn("vkDestroyInstance", g_vkDestroyInstance);
@@ -1083,7 +1100,10 @@ struct retro_hw_render_interface_vulkan *get_render_interface() {
 void begin_frame() {
     if (!g_ready) return;
     if (g_swapchain_dirty && g_window && g_win_w > 0 && g_win_h > 0) {
-        g_vkDeviceWaitIdle(g_device);
+        std::lock_guard<std::mutex> lock(g_queue_mutex);
+        if (g_device != VK_NULL_HANDLE && g_vkDeviceWaitIdle) {
+            g_vkDeviceWaitIdle(g_device);
+        }
         create_swapchain(g_win_w, g_win_h);
     }
     g_has_core_image = false;
@@ -1091,7 +1111,13 @@ void begin_frame() {
     g_core_cmds.clear();
     g_core_signal_sem = VK_NULL_HANDLE;
     g_has_acquired = false;
-    g_vkWaitForFences(g_device, 1, &g_in_flight_fences[g_sync_index], VK_TRUE, UINT64_MAX);
+    if (g_in_flight_fences[g_sync_index] != VK_NULL_HANDLE && g_vkWaitForFences) {
+        VkResult wr = g_vkWaitForFences(g_device, 1, &g_in_flight_fences[g_sync_index], VK_TRUE, FENCE_TIMEOUT_NS);
+        if (wr == VK_TIMEOUT) {
+            VK_LOGE("vkWaitForFences timed out on slot %u; marking swapchain dirty", g_sync_index);
+            g_swapchain_dirty = true;
+        }
+    }
 }
 
 bool present_frame(
@@ -1108,12 +1134,15 @@ bool present_frame(
 
     const uint32_t slot = g_sync_index;
     VkResult acq = g_vkAcquireNextImageKHR(
-        g_device, g_swapchain, UINT64_MAX, g_acquire_sems[slot], VK_NULL_HANDLE, &g_swap_image_index);
+        g_device, g_swapchain, FENCE_TIMEOUT_NS, g_acquire_sems[slot], VK_NULL_HANDLE, &g_swap_image_index);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         g_swapchain_dirty = true;
         return false;
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        if (acq == VK_TIMEOUT) {
+            g_swapchain_dirty = true;
+        }
         return false;
     }
     g_has_acquired = true;
@@ -1130,7 +1159,10 @@ bool present_frame(
             coreSub.signalSemaphoreCount = 1;
             coreSub.pSignalSemaphores = &g_core_signal_sem;
         }
-        g_vkQueueSubmit(g_queue, 1, &coreSub, VK_NULL_HANDLE);
+        VkResult coreRes = g_vkQueueSubmit(g_queue, 1, &coreSub, VK_NULL_HANDLE);
+        if (coreRes != VK_SUCCESS) {
+            VK_LOGE("Core vkQueueSubmit failed: %d", static_cast<int>(coreRes));
+        }
         g_core_cmds.clear();
     }
 
@@ -1215,6 +1247,12 @@ bool present_frame(
 #endif
 
     if (!usedColorPass) {
+        if (!g_swap_supports_transfer_dst) {
+            g_vkEndCommandBuffer(cmd);
+            VK_LOGE("Swapchain lacks TRANSFER_DST and color shader pipeline unavailable; skipping blit frame");
+            g_swapchain_dirty = true;
+            return false;
+        }
         cmd_image_barrier(cmd, dstImg,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                           0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1224,15 +1262,20 @@ bool present_frame(
         VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         g_vkCmdClearColorImage(cmd, dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
 
-        cmd_image_barrier(cmd, srcImg,
-                          g_core_image.image_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const bool needQfTransfer =
+            g_core_src_queue_family != VK_QUEUE_FAMILY_IGNORED &&
+            g_core_src_queue_family != g_queue_family;
+        cmd_image_barrier_qf(cmd, srcImg,
+                             g_core_image.image_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             needQfTransfer ? g_core_src_queue_family : VK_QUEUE_FAMILY_IGNORED,
+                             needQfTransfer ? g_queue_family : VK_QUEUE_FAMILY_IGNORED);
 
-        const int32_t dstW = static_cast<int32_t>(std::lround(sw * sx));
-        const int32_t dstH = static_cast<int32_t>(std::lround(sh * sy));
-        const int32_t offX = (static_cast<int32_t>(g_swap_extent.width) - dstW) / 2;
-        const int32_t offY = (static_cast<int32_t>(g_swap_extent.height) - dstH) / 2;
+        const int32_t dstW = std::max(1, static_cast<int32_t>(std::lround(sw * sx)));
+        const int32_t dstH = std::max(1, static_cast<int32_t>(std::lround(sh * sy)));
+        const int32_t offX = std::max(0, (static_cast<int32_t>(g_swap_extent.width) - dstW) / 2);
+        const int32_t offY = std::max(0, (static_cast<int32_t>(g_swap_extent.height) - dstH) / 2);
 
         VkImageBlit blit = {};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1246,10 +1289,12 @@ bool present_frame(
                          dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          1, &blit, linearFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 
-        cmd_image_barrier(cmd, srcImg,
-                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_core_image.image_layout,
-                          VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        cmd_image_barrier_qf(cmd, srcImg,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_core_image.image_layout,
+                             VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             needQfTransfer ? g_queue_family : VK_QUEUE_FAMILY_IGNORED,
+                             needQfTransfer ? g_core_src_queue_family : VK_QUEUE_FAMILY_IGNORED);
         cmd_image_barrier(cmd, dstImg,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                           VK_ACCESS_TRANSFER_WRITE_BIT, 0,
@@ -1280,7 +1325,20 @@ bool present_frame(
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &g_present_sems[slot];
-    if (g_vkQueueSubmit(g_queue, 1, &si, g_in_flight_fences[slot]) != VK_SUCCESS) {
+    VkResult subRes = g_vkQueueSubmit(g_queue, 1, &si, g_in_flight_fences[slot]);
+    if (subRes != VK_SUCCESS) {
+        VK_LOGE("Present vkQueueSubmit failed (%d); recreating fence for slot %u to avoid deadlock",
+                static_cast<int>(subRes), slot);
+        if (g_vkDestroyFence && g_vkCreateFence) {
+            g_vkDestroyFence(g_device, g_in_flight_fences[slot], nullptr);
+            VkFenceCreateInfo fi = {};
+            fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            if (g_vkCreateFence(g_device, &fi, nullptr, &g_in_flight_fences[slot]) != VK_SUCCESS) {
+                g_in_flight_fences[slot] = VK_NULL_HANDLE;
+            }
+        }
+        g_swapchain_dirty = true;
         return false;
     }
 

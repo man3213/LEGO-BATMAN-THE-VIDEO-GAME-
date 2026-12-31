@@ -185,26 +185,17 @@ jobs:
           echo "Bundled ARM64 cores:"
           ls -lh app/src/main/jniLibs/arm64-v8a/ || true
 
-      - name: Sync Upstream libretro_vulkan.h Header (with fallback)
+      - name: Verify Self-Contained Local libretro_vulkan.h Header
         shell: bash
         run: |
           set -euo pipefail
           TARGET="app/src/main/cpp/libretro_vulkan.h"
-          if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
-            "https://raw.githubusercontent.com/libretro/libretro-common/master/include/libretro_vulkan.h" \
-            -o "${TARGET}.upstream"; then
-            if grep -q "retro_hw_render_interface_vulkan" "${TARGET}.upstream" && \
-               grep -q "retro_hw_render_context_negotiation_interface_vulkan" "${TARGET}.upstream"; then
-              mv "${TARGET}.upstream" "$TARGET"
-              echo "Updated $TARGET from upstream libretro-common"
-            else
-              echo "::warning::Downloaded libretro_vulkan.h failed sanity check; keeping bundled copy"
-              rm -f "${TARGET}.upstream"
-            fi
-          else
-            echo "::warning::Failed to download upstream libretro_vulkan.h; keeping bundled copy"
-            rm -f "${TARGET}.upstream"
-          fi
+          test -f "$TARGET"
+          grep -q "VK_NO_PROTOTYPES" "$TARGET"
+          grep -q "VK_USE_PLATFORM_ANDROID_KHR" "$TARGET"
+          grep -q "retro_hw_render_interface_vulkan" "$TARGET"
+          grep -q "retro_hw_render_context_negotiation_interface_vulkan" "$TARGET"
+          echo "Verified self-contained Android Vulkan header: $TARGET"
 
       - name: Download PCSX2 / LRPS2 System Assets & Fresh GameIndex.yaml
         shell: bash
@@ -298,13 +289,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p build_logs
           if command -v gradle >/dev/null 2>&1; then
-            gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace
+            gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace 2>&1 | tee build_logs/assembleDebug.log
           else
             chmod +x gradlew
             sed -i 's/\r$//' gradlew || true
-            ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace
+            ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace 2>&1 | tee build_logs/assembleDebug.log
           fi
+
+      - name: Upload Build Failure Logs
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-failure-logs
+          path: |
+            build_logs/
+            app/.cxx/**/*.log
+            app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Rename & Verify Output APK
         shell: bash
@@ -337,11 +341,16 @@ jobs:
           unzip -oq "$DEST_APK" "lib/arm64-v8a/libretrobridge.so" -d tmp_verify_so
           SO_PATH="tmp_verify_so/lib/arm64-v8a/libretrobridge.so"
           if command -v readelf >/dev/null 2>&1; then
-            if ! readelf -Ws "$SO_PATH" | grep -q "onVulkanSurfaceCreated"; then
-              echo "::error::Missing Vulkan JNI export onVulkanSurfaceCreated in libretrobridge.so"
-              exit 1
-            fi
-            echo "Verified Vulkan JNI export onVulkanSurfaceCreated"
+            SYMS="$(readelf -Ws "$SO_PATH")"
+            for fn in onVulkanSurfaceCreated onVulkanDrawFrame onVulkanSurfaceChanged onVulkanSurfaceDestroyed isVulkanLoaderAvailable; do
+              if ! grep -q "$fn" <<< "$SYMS"; then
+                echo "::error::Missing Vulkan JNI export $fn in libretrobridge.so"
+                exit 1
+              fi
+            done
+            echo "Verified all Vulkan JNI exports in libretrobridge.so"
+            echo "ELF LOAD segment alignment:"
+            readelf -lW "$SO_PATH" | grep "LOAD" || true
           fi
           rm -rf tmp_verify_so
 

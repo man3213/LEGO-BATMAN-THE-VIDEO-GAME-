@@ -188,6 +188,7 @@ class LauncherRepository(private val context: Context) {
             "libpcsx2_libretro.so",
             "libplay_libretro.so"
         )
+        const val SAVE_STATE_SLOT_COUNT = 4
         private val CORE_PRIORITY_NO_BIOS = listOf(
             "libplay_libretro.so",
             "libpcee2_libretro.so",
@@ -342,9 +343,52 @@ class LauncherRepository(private val context: Context) {
     fun getSavesDir(): File = File(context.filesDir, "saves").apply { mkdirs() }
     fun getStatesDir(): File = File(context.filesDir, "states").apply { mkdirs() }
 
-    fun getSaveStateFile(gameFileName: String): File {
+    data class SaveStateSlotInfo(
+        val slot: Int,
+        val stateFile: File,
+        val thumbFile: File,
+        val exists: Boolean,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long,
+        val hasThumb: Boolean
+    )
+
+    fun getSaveStateFile(gameFileName: String, slot: Int = 0): File {
+        val clamped = slot.coerceIn(0, SAVE_STATE_SLOT_COUNT - 1)
         val safeBase = gameFileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        return File(getStatesDir(), "$safeBase.ps2.slot0.state")
+        return File(getStatesDir(), "$safeBase.ps2.slot$clamped.state")
+    }
+
+    fun getSaveStateThumbFile(gameFileName: String, slot: Int = 0): File {
+        val clamped = slot.coerceIn(0, SAVE_STATE_SLOT_COUNT - 1)
+        val safeBase = gameFileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(getStatesDir(), "$safeBase.ps2.slot$clamped.png")
+    }
+
+    fun listSaveStateSlots(gameFileName: String): List<SaveStateSlotInfo> {
+        return (0 until SAVE_STATE_SLOT_COUNT).map { slot ->
+            val sf = getSaveStateFile(gameFileName, slot)
+            val tf = getSaveStateThumbFile(gameFileName, slot)
+            val exists = sf.exists() && sf.length() > 0L
+            SaveStateSlotInfo(
+                slot = slot,
+                stateFile = sf,
+                thumbFile = tf,
+                exists = exists,
+                sizeBytes = if (exists) sf.length() else 0L,
+                lastModifiedMs = if (exists) sf.lastModified() else 0L,
+                hasThumb = exists && tf.exists() && tf.length() > 0L
+            )
+        }
+    }
+
+    fun deleteSaveStateSlot(gameFileName: String, slot: Int): Boolean {
+        val sf = getSaveStateFile(gameFileName, slot)
+        val tf = getSaveStateThumbFile(gameFileName, slot)
+        var ok = true
+        if (sf.exists()) ok = sf.delete() && ok
+        if (tf.exists()) tf.delete()
+        return ok
     }
 
     fun resolveBestPs2Core(hasBios: Boolean): File? {
@@ -472,7 +516,9 @@ class LauncherRepository(private val context: Context) {
                         .trim()
                     val display = if (rawBase.isNotEmpty()) rawBase else file.name
                     val lastPlayed = prefs[Keys.lastPlayedKey(file.name)] ?: 0L
-                    val hasState = getSaveStateFile(file.name).let { it.exists() && it.length() > 0L }
+                    val hasState = (0 until SAVE_STATE_SLOT_COUNT).any { slot ->
+                        getSaveStateFile(file.name, slot).let { it.exists() && it.length() > 0L }
+                    }
                     val regionProfile = Ps2RegionDetector.detectFromNameAndFile(file.name, file.absolutePath)
                     ImportedGame(
                         name = file.name,
@@ -556,8 +602,9 @@ class LauncherRepository(private val context: Context) {
     }
 
     fun deleteGame(game: ImportedGame): Boolean {
-        val stateFile = getSaveStateFile(game.name)
-        if (stateFile.exists()) stateFile.delete()
+        (0 until SAVE_STATE_SLOT_COUNT).forEach { slot ->
+            deleteSaveStateSlot(game.name, slot)
+        }
         return File(game.path).delete()
     }
 

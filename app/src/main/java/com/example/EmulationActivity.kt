@@ -1,11 +1,15 @@
 package com.example
 
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.view.PixelCopy
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -44,8 +48,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -95,6 +97,7 @@ import com.example.data.Ps2RegionDetector
 import com.example.data.RenderBackendMode
 import com.example.data.ThermalStateLabel
 import com.example.nativebridge.LibretroNative
+import com.example.ui.SaveStateSlotsPanel
 import com.example.ui.StatusPill
 import com.example.ui.VirtualPadOverlay
 import com.example.ui.theme.GothamGold
@@ -112,6 +115,7 @@ import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
@@ -169,6 +173,7 @@ class EmulationActivity : ComponentActivity() {
     }
 
     private var glView: GLSurfaceView? = null
+    private var vulkanView: SurfaceView? = null
     private var vulkanRunner: VulkanRenderRunner? = null
     private var engineRunning = false
     private var activityPaused = false
@@ -233,7 +238,6 @@ class EmulationActivity : ComponentActivity() {
         val deviceProfile = DeviceProfileDetector.detect(applicationContext)
         val hasBios = repo.hasValidMainBios()
         val coreFile = repo.resolveBestPs2Core(hasBios)
-        val saveStateFile = repo.getSaveStateFile(gameName)
         val regionProfile = Ps2RegionDetector.detectFromNameAndFile(gameName, gamePath.ifBlank { null })
         val overrideHz = intent.getDoubleExtra(EXTRA_REGION_VSYNC_HZ, 0.0)
         val targetVsyncHz = if (overrideHz in 45.0..65.0) overrideHz else regionProfile.region.targetVsyncHz
@@ -316,6 +320,63 @@ class EmulationActivity : ComponentActivity() {
             )
         }
 
+        fun pushAllCoreOptions(useVulkan: Boolean) {
+            LibretroNative.setPreferredBackend(useVulkan)
+            LibretroNative.setTargetFpsOverride(targetVsyncHz)
+            LibretroNative.updateColorOptions(
+                initBrightness,
+                initContrast,
+                initGamma,
+                initSaturation,
+                initExpandTv,
+                initSwapRB
+            )
+            LibretroNative.setMaxFboSize(fboW, fboH)
+
+            val pcsx2ResMult = "${upscaleInt}x"
+            // Play! core only exposes 1x | 2x | 4x | 8x
+            val playResMult = if (resW >= 1280) "2x" else "1x"
+
+            // Play! (optional HLE fallback)
+            LibretroNative.setCoreVar("play_res_multi", playResMult)
+            LibretroNative.setCoreVar("play_bilinear_filtering", if (linearFilter) "enabled" else "disabled")
+            LibretroNative.setCoreVar("play_presentation_mode", "Fit Screen")
+
+            // PCEE2 / PCSX2 ARM64 core options
+            val rendererName = when {
+                !hwTransform -> "Software"
+                useVulkan -> "Vulkan"
+                else -> "OpenGL"
+            }
+            val effectiveBlendCore = if (isLowTier && disableSlowEffects && blendingAccuracy.iniValue > 1) {
+                BlendingAccuracyMode.BASIC.coreValue
+            } else {
+                blendingAccuracy.coreValue
+            }
+            if (biosToUse.isNotBlank()) {
+                LibretroNative.setCoreVar("pcsx2_bios", biosToUse)
+            }
+            LibretroNative.setCoreVar("pcsx2_fastboot", "enabled")
+            LibretroNative.setCoreVar("pcsx2_fast_boot", "enabled")
+            LibretroNative.setCoreVar("pcsx2_upscale_multiplier", pcsx2ResMult)
+            LibretroNative.setCoreVar("pcsx2_enable_hw_hacks", "enabled")
+            LibretroNative.setCoreVar("pcsx2_auto_flush", if (autoFlush) "enabled" else "disabled")
+            LibretroNative.setCoreVar("pcsx2_half_pixel_offset", if (halfPixelOffset) "Normal (Vertex)" else "disabled")
+            LibretroNative.setCoreVar("pcsx2_mtvu", "enabled")
+            LibretroNative.setCoreVar("pcsx2_renderer", rendererName)
+            LibretroNative.setCoreVar("pcsx2_bilinear_filtering", if (linearFilter) "bilinear" else "nearest")
+            LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (isLowTier && disableSlowEffects) "-1" else "0")
+            LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "2") "1" else "0")
+            LibretroNative.setCoreVar("pcsx2_speedhacks_presets", if (isLowTier) "2" else "1")
+            LibretroNative.setCoreVar("pcsx2_mipmapping", "basic")
+            LibretroNative.setCoreVar("pcsx2_mipmap", "basic")
+            LibretroNative.setCoreVar("pcsx2_fxaa", "disabled")
+            LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
+            LibretroNative.setCoreVar("pcsx2_blending_accuracy", effectiveBlendCore)
+            LibretroNative.setCoreVar("pcsx2_hw_download_mode", hwDownloadMode.coreValue)
+            LibretroNative.setCoreVar("pcsx2_widescreen_hint", if (aspectMode == 0) "enabled" else "disabled")
+        }
+
         if (canRunNative && coreFile != null) {
             try {
                 engineRunning = true
@@ -330,60 +391,7 @@ class EmulationActivity : ComponentActivity() {
                     aspectMode = aspectMode,
                     linearFilter = linearFilter
                 )
-                LibretroNative.setPreferredBackend(wantsVulkan)
-                LibretroNative.setTargetFpsOverride(targetVsyncHz)
-                LibretroNative.updateColorOptions(
-                    initBrightness,
-                    initContrast,
-                    initGamma,
-                    initSaturation,
-                    initExpandTv,
-                    initSwapRB
-                )
-                LibretroNative.setMaxFboSize(fboW, fboH)
-
-                val pcsx2ResMult = "${upscaleInt}x"
-                // Play! core only exposes 1x | 2x | 4x | 8x
-                val playResMult = if (resW >= 1280) "2x" else "1x"
-
-                // Play! (optional HLE fallback)
-                LibretroNative.setCoreVar("play_res_multi", playResMult)
-                LibretroNative.setCoreVar("play_bilinear_filtering", if (linearFilter) "enabled" else "disabled")
-                LibretroNative.setCoreVar("play_presentation_mode", "Fit Screen")
-
-                // PCEE2 / PCSX2 ARM64 core options
-                val rendererName = when {
-                    !hwTransform -> "Software"
-                    wantsVulkan -> "Vulkan"
-                    else -> "OpenGL"
-                }
-                val effectiveBlendCore = if (isLowTier && disableSlowEffects && blendingAccuracy.iniValue > 1) {
-                    BlendingAccuracyMode.BASIC.coreValue
-                } else {
-                    blendingAccuracy.coreValue
-                }
-                if (biosToUse.isNotBlank()) {
-                    LibretroNative.setCoreVar("pcsx2_bios", biosToUse)
-                }
-                LibretroNative.setCoreVar("pcsx2_fastboot", "enabled")
-                LibretroNative.setCoreVar("pcsx2_fast_boot", "enabled")
-                LibretroNative.setCoreVar("pcsx2_upscale_multiplier", pcsx2ResMult)
-                LibretroNative.setCoreVar("pcsx2_enable_hw_hacks", "enabled")
-                LibretroNative.setCoreVar("pcsx2_auto_flush", if (autoFlush) "enabled" else "disabled")
-                LibretroNative.setCoreVar("pcsx2_half_pixel_offset", if (halfPixelOffset) "Normal (Vertex)" else "disabled")
-                LibretroNative.setCoreVar("pcsx2_mtvu", "enabled")
-                LibretroNative.setCoreVar("pcsx2_renderer", rendererName)
-                LibretroNative.setCoreVar("pcsx2_bilinear_filtering", if (linearFilter) "bilinear" else "nearest")
-                LibretroNative.setCoreVar("pcsx2_ee_cycle_rate", if (isLowTier && disableSlowEffects) "-1" else "0")
-                LibretroNative.setCoreVar("pcsx2_ee_cycle_skip", if (frameskip == "2") "1" else "0")
-                LibretroNative.setCoreVar("pcsx2_speedhacks_presets", if (isLowTier) "2" else "1")
-                LibretroNative.setCoreVar("pcsx2_mipmapping", "basic")
-                LibretroNative.setCoreVar("pcsx2_mipmap", "basic")
-                LibretroNative.setCoreVar("pcsx2_fxaa", "disabled")
-                LibretroNative.setCoreVar("pcsx2_anisotropic_filter", "0")
-                LibretroNative.setCoreVar("pcsx2_blending_accuracy", effectiveBlendCore)
-                LibretroNative.setCoreVar("pcsx2_hw_download_mode", hwDownloadMode.coreValue)
-                LibretroNative.setCoreVar("pcsx2_widescreen_hint", if (aspectMode == 0) "enabled" else "disabled")
+                pushAllCoreOptions(useVulkan = wantsVulkan)
             } catch (t: Throwable) {
                 engineRunning = false
                 Toast.makeText(
@@ -414,12 +422,16 @@ class EmulationActivity : ComponentActivity() {
                 var swapRB by remember { mutableStateOf(initSwapRB) }
                 var activeColorPreset by remember { mutableStateOf(ColorPreset.CUSTOM) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol atau analog untuk menguji") }
+                var fallbackNotice by remember { mutableStateOf<String?>(null) }
+                var selectedSaveSlot by remember { mutableIntStateOf(0) }
+                var saveSlots by remember { mutableStateOf(repo.listSaveStateSlots(gameName)) }
 
                 onThermalChangedUi = { thermalState = it }
                 onMenuToggleRequested = {
                     val next = !showMenu
                     showMenu = next
                     isMenuOpen = next
+                    if (next) saveSlots = repo.listSaveStateSlots(gameName)
                     if (engineRunning) LibretroNative.setPaused(next)
                 }
                 onInputPreviewUpdate = { label -> lastInputLabel = label }
@@ -450,17 +462,20 @@ class EmulationActivity : ComponentActivity() {
                                     if (backendMode == RenderBackendMode.AUTO_VULKAN) {
                                         writeIniForBackend(useVulkan = false)
                                         try {
-                                            LibretroNative.setPreferredBackend(false)
-                                            LibretroNative.setCoreVar("pcsx2_renderer", if (hwTransform) "OpenGL" else "Software")
+                                            pushAllCoreOptions(useVulkan = false)
                                         } catch (_: Throwable) {
                                         }
                                         vulkanRunner?.stop()
                                         vulkanRunner = null
+                                        vulkanView = null
                                         activeBackend = BACKEND_GLES
                                         backendBadge = "GL${deviceProfile.glesMajor}"
+                                        fallbackNotice = err.ifBlank {
+                                            "Driver Vulkan tidak aktif — beralih otomatis ke OpenGL ES ${deviceProfile.glesVersion}."
+                                        }
                                         Toast.makeText(
                                             this@EmulationActivity,
-                                            "Vulkan tidak aktif pada core/driver ini — beralih otomatis ke OpenGL ES ${deviceProfile.glesVersion}.",
+                                            "Vulkan tidak aktif pada core/driver ini — beralih otomatis ke OpenGL ES ${deviceProfile.glesVersion} (seluruh opsi PS2 dipertahankan).",
                                             Toast.LENGTH_LONG
                                         ).show()
                                     } else {
@@ -620,6 +635,7 @@ class EmulationActivity : ComponentActivity() {
                         }
                         IconButton(
                             onClick = {
+                                saveSlots = repo.listSaveStateSlots(gameName)
                                 if (engineRunning) LibretroNative.setPaused(true)
                                 isMenuOpen = true
                                 showMenu = true
@@ -669,6 +685,12 @@ class EmulationActivity : ComponentActivity() {
                                             style = MaterialTheme.typography.labelSmall,
                                             color = GothamTextSecondary
                                         )
+                                        fallbackNotice?.let { notice ->
+                                            StatusPill(
+                                                label = "Fallback GLES: $notice",
+                                                color = StatusWarning
+                                            )
+                                        }
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = showPad, onCheckedChange = { showPad = it })
@@ -737,41 +759,46 @@ class EmulationActivity : ComponentActivity() {
                                             valueRange = 0.70f..1.60f,
                                             colors = SliderDefaults.colors(thumbColor = GothamGold, activeTrackColor = GothamGold)
                                         )
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    val ok = LibretroNative.saveState(saveStateFile.absolutePath)
-                                                    Toast.makeText(
-                                                        this@EmulationActivity,
-                                                        if (ok) "State tersimpan!" else "Gagal menyimpan state",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                },
-                                                modifier = Modifier.weight(1f).testTag("save_state_button")
-                                            ) {
-                                                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(stringResource(R.string.action_save_state))
+                                        SaveStateSlotsPanel(
+                                            slots = saveSlots,
+                                            selectedSlot = selectedSaveSlot,
+                                            onSelectSlot = { selectedSaveSlot = it },
+                                            onSave = { slot ->
+                                                val stateFile = repo.getSaveStateFile(gameName, slot)
+                                                val thumbFile = repo.getSaveStateThumbFile(gameName, slot)
+                                                val ok = LibretroNative.saveState(stateFile.absolutePath)
+                                                if (ok) {
+                                                    val targetView = if (activeBackend == BACKEND_VULKAN) vulkanView else glView
+                                                    captureSurfaceThumbnail(targetView, thumbFile) {
+                                                        saveSlots = repo.listSaveStateSlots(gameName)
+                                                    }
+                                                    saveSlots = repo.listSaveStateSlots(gameName)
+                                                }
+                                                Toast.makeText(
+                                                    this@EmulationActivity,
+                                                    if (ok) "State Slot $slot tersimpan!" else "Gagal menyimpan Slot $slot",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            },
+                                            onLoad = { slot ->
+                                                val stateFile = repo.getSaveStateFile(gameName, slot)
+                                                val ok = LibretroNative.loadState(stateFile.absolutePath)
+                                                Toast.makeText(
+                                                    this@EmulationActivity,
+                                                    if (ok) "State Slot $slot dimuat!" else "Slot $slot masih kosong / gagal muat",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            },
+                                            onDelete = { slot ->
+                                                val deleted = repo.deleteSaveStateSlot(gameName, slot)
+                                                saveSlots = repo.listSaveStateSlots(gameName)
+                                                Toast.makeText(
+                                                    this@EmulationActivity,
+                                                    if (deleted) "Slot $slot dihapus" else "Gagal menghapus Slot $slot",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                             }
-                                            OutlinedButton(
-                                                onClick = {
-                                                    val ok = LibretroNative.loadState(saveStateFile.absolutePath)
-                                                    Toast.makeText(
-                                                        this@EmulationActivity,
-                                                        if (ok) "State dimuat!" else "Belum ada save state",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                },
-                                                modifier = Modifier.weight(1f).testTag("load_state_button")
-                                            ) {
-                                                Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(stringResource(R.string.action_load_state))
-                                            }
-                                        }
+                                        )
                                         OutlinedButton(
                                             onClick = {
                                                 LibretroNative.resetGame()
@@ -1109,6 +1136,7 @@ class EmulationActivity : ComponentActivity() {
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 SurfaceView(ctx).apply {
+                    vulkanView = this
                     holder.setFormat(PixelFormat.RGBA_8888)
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(h: SurfaceHolder) {
@@ -1252,12 +1280,49 @@ class EmulationActivity : ComponentActivity() {
         }
     }
 
+    private fun captureSurfaceThumbnail(surfaceView: SurfaceView?, outFile: File, onComplete: () -> Unit) {
+        if (surfaceView == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val w = surfaceView.width
+        val h = surfaceView.height
+        if (w <= 0 || h <= 0 || !surfaceView.holder.surface.isValid) return
+        val targetW = 320.coerceAtMost(w)
+        val targetH = ((h.toFloat() / w.toFloat()) * targetW).roundToInt().coerceIn(90, 240)
+        try {
+            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            PixelCopy.request(
+                surfaceView,
+                bitmap,
+                { result ->
+                    if (result == PixelCopy.SUCCESS) {
+                        Thread {
+                            try {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { fos ->
+                                    bitmap.compress(Bitmap.CompressFormat.PNG, 85, fos)
+                                }
+                            } catch (_: Throwable) {
+                            } finally {
+                                bitmap.recycle()
+                                runOnUiThread { onComplete() }
+                            }
+                        }.start()
+                    } else {
+                        bitmap.recycle()
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onDestroy() {
         unregisterThermalListener()
         isMenuOpen = false
         activityPaused = true
         vulkanRunner?.stop()
         vulkanRunner = null
+        vulkanView = null
         if (engineRunning) {
             engineRunning = false
             LibretroNative.setPaused(true)

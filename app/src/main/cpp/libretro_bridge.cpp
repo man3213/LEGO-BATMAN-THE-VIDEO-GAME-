@@ -1427,7 +1427,7 @@ namespace {
         return out;
     }
 
-    void shutdown_locked() {
+    void shutdown_locked(bool clearConfig = true) {
         g_game_loaded = false;
         g_paused = false;
         g_pacer_initialized = false;
@@ -1440,7 +1440,7 @@ namespace {
         if (p_retro_unload_game) p_retro_unload_game();
         if (p_retro_deinit) p_retro_deinit();
         if (wasVk || retrovk::is_ready()) {
-            retrovk::destroy_context(false);
+            retrovk::destroy_context(!clearConfig);
         }
         retrovk::clear_negotiation_interface();
         if (g_vk_window) {
@@ -1455,7 +1455,9 @@ namespace {
         reset_core_symbols();
         g_allowed_values.clear();
         g_vars.clear();
-        g_requested_vars.clear();
+        if (clearConfig) {
+            g_requested_vars.clear();
+        }
         std::vector<uint16_t>().swap(g_sw_conv_buf);
         std::vector<uint8_t>().swap(g_sw_row_buf);
         g_hw_render = {};
@@ -1679,7 +1681,7 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
         !p_retro_load_game || !p_retro_run) {
         g_last_error = "Simbol Libretro tidak lengkap di core PS2.";
         LOGE("%s", g_last_error.c_str());
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
@@ -1697,7 +1699,7 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
     if (!p_retro_load_game(&info)) {
         g_last_error = "Gagal memuat game PS2 (pastikan BIOS PS2 valid jika memakai PCEE2/PCSX2): " + g_game_path;
         LOGE("%s", g_last_error.c_str());
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
@@ -1820,19 +1822,20 @@ RETRO_JNI(jboolean, onVulkanSurfaceCreated)(JNIEnv *env, jobject, jobject surfac
         return JNI_TRUE;
     }
 
-    shutdown_locked();
+    // Keep requested core options so Vulkan startup & fallback to GLES retain full PCSX2/Play! config
+    shutdown_locked(false);
     g_vk_window = win;
     g_screen_w.store(width, std::memory_order_relaxed);
     g_screen_h.store(height, std::memory_order_relaxed);
 
     if (g_core_path.empty() || g_game_path.empty()) {
         g_last_error = "Path core PS2 atau file game kosong.";
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
     if (!load_core_and_symbols("dlopen core PS2 gagal: ")) {
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
@@ -1849,20 +1852,20 @@ RETRO_JNI(jboolean, onVulkanSurfaceCreated)(JNIEnv *env, jobject, jobject surfac
     info.path = g_game_path.c_str();
     if (!p_retro_load_game(&info)) {
         g_last_error = "Gagal memuat game PS2 pada mode Vulkan (periksa BIOS PS2).";
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
     if (g_hw_render.context_type != RETRO_HW_CONTEXT_VULKAN) {
         g_last_error = "Core PS2 tidak memilih konteks Vulkan; beralih ke OpenGL ES 3.2.";
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
 
     std::string vkErr;
     if (!retrovk::init_context(g_vk_window, width, height, vkErr)) {
         g_last_error = vkErr;
-        shutdown_locked();
+        shutdown_locked(false);
         return JNI_FALSE;
     }
     g_vulkan_active.store(true, std::memory_order_release);
@@ -1894,7 +1897,8 @@ RETRO_JNI(void, onVulkanSurfaceChanged)(JNIEnv *env, jobject, jobject surfaceObj
     if (surfaceObj && g_vulkan_active.load()) {
         ANativeWindow *newWin = ANativeWindow_fromSurface(env, surfaceObj);
         if (newWin) {
-            if (g_vk_window && g_vk_window != newWin) {
+            // ANativeWindow_fromSurface always increments refcount, even for the same underlying surface.
+            if (g_vk_window) {
                 ANativeWindow_release(g_vk_window);
             }
             g_vk_window = newWin;

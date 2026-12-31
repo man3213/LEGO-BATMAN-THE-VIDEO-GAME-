@@ -31,47 +31,55 @@ target_link_options(retrobridge PRIVATE
     -Wl,-z,max-page-size=16384
 )
 
-# Optionally compile Vulkan color-correction GLSL shaders with NDK glslc when available
+# Compile Vulkan color-correction GLSL shaders to binary SPIR-V with NDK glslc when available
 find_program(GLSLC_EXECUTABLE
     NAMES glslc
     HINTS
         "${ANDROID_NDK}/shader-tools/linux-x86_64"
         "${ANDROID_NDK}/shader-tools/darwin-x86_64"
         "${ANDROID_NDK}/shader-tools/windows-x86_64"
+        "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64"
+        "${CMAKE_ANDROID_NDK}/shader-tools/darwin-x86_64"
+        "${CMAKE_ANDROID_NDK}/shader-tools/windows-x86_64"
+        "$ENV{ANDROID_NDK}/shader-tools/linux-x86_64"
+        "$ENV{ANDROID_HOME}/ndk/$ENV{ANDROID_NDK_VERSION}/shader-tools/linux-x86_64"
 )
 
 if(GLSLC_EXECUTABLE)
+    message(STATUS "Found NDK glslc: ${GLSLC_EXECUTABLE}")
     set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
     file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
 
     add_custom_command(
         OUTPUT "${SHADER_OUT_DIR}/present_color_vert_spv.h"
-        COMMAND "${GLSLC_EXECUTABLE}" -O -mfmt=c
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_OUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" -O
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/present_color.vert"
-                -o "${SHADER_OUT_DIR}/present_color_vert_spv.h.inc"
+                -o "${SHADER_OUT_DIR}/present_color.vert.spv"
         COMMAND "${CMAKE_COMMAND}"
-                "-DINPUT=${SHADER_OUT_DIR}/present_color_vert_spv.h.inc"
+                "-DINPUT=${SHADER_OUT_DIR}/present_color.vert.spv"
                 "-DOUTPUT=${SHADER_OUT_DIR}/present_color_vert_spv.h"
                 "-DARRAY_NAME=kPresentColorVertSpv"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wrap_spv.cmake"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/present_color.vert"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wrap_spv.cmake"
-        COMMENT "Compiling Vulkan vertex shader to SPIR-V header"
+        COMMENT "Compiling Vulkan vertex shader to binary SPIR-V header"
     )
 
     add_custom_command(
         OUTPUT "${SHADER_OUT_DIR}/present_color_frag_spv.h"
-        COMMAND "${GLSLC_EXECUTABLE}" -O -mfmt=c
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_OUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" -O
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/present_color.frag"
-                -o "${SHADER_OUT_DIR}/present_color_frag_spv.h.inc"
+                -o "${SHADER_OUT_DIR}/present_color.frag.spv"
         COMMAND "${CMAKE_COMMAND}"
-                "-DINPUT=${SHADER_OUT_DIR}/present_color_frag_spv.h.inc"
+                "-DINPUT=${SHADER_OUT_DIR}/present_color.frag.spv"
                 "-DOUTPUT=${SHADER_OUT_DIR}/present_color_frag_spv.h"
                 "-DARRAY_NAME=kPresentColorFragSpv"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wrap_spv.cmake"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/present_color.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/wrap_spv.cmake"
-        COMMENT "Compiling Vulkan fragment shader to SPIR-V header"
+        COMMENT "Compiling Vulkan fragment shader to binary SPIR-V header"
     )
 
     target_sources(retrobridge PRIVATE
@@ -80,6 +88,8 @@ if(GLSLC_EXECUTABLE)
     )
     target_include_directories(retrobridge PRIVATE "${SHADER_OUT_DIR}")
     target_compile_definitions(retrobridge PRIVATE HAVE_VK_COLOR_SHADERS=1)
+else()
+    message(STATUS "NDK glslc not found; Vulkan backend will use zero-copy vkCmdBlitImage fallback")
 endif()
 
 target_link_libraries(retrobridge
